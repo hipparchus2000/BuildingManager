@@ -173,7 +173,19 @@ cooling time constant, not a measurement) and tariffs; it runs the smart
 controller and the dumb-timer baseline and charts room temperatures,
 setpoint, outside temperature and heating demand, with a comparison
 table. Same caveats as below: synthetic weather, mock supervisor,
-guessed time constants, placeholder tariffs.
+placeholder tariffs.
+
+If a fit JSON exists (`output/fit_report.json` from `fit_report.py`,
+legacy `output/gas_model_fit.json`, or `--fit-json PATH` / env
+`BUILDINGMANAGER_FIT_JSON`) the GUI displays the fitted UA, tau_fast
+and tau_slow with the 5% profile interval and preliminary/fitted
+status instead of bare guesses. Display only by default — scenario
+numbers are unchanged (week-away smart 558.7 vs dumb 868.2 kWh).
+An opt-in checkbox scales the rooms' cooling tau by the fitted slow
+tau (capped x0.5-x3): a crude what-if mapping between two different
+model shapes, not a calibration. With no fit file the GUI falls back
+to the guessed taus and says so; a corrupt/implausible fit file is
+ignored the same way.
 
 ## How to run it
 
@@ -381,3 +393,48 @@ front/living, kitchen, bedroom 1/2) or generic
 `timestamp_utc,t_front_c,t_kitchen_c,t_bedroom1_c,t_bedroom2_c`.
 Chart `output/gas_model_multiroom_chart.png`: per-room Ta vs spots/
 setpoint/Tout, offsets vs front, gas actual vs model, per-room fabric.
+
+
+## Fitted-data pipeline (`fit_report.py`) — the refit, one command
+
+Stdlib-only fast profile fit of the same two-state model as
+`gas_model.py`, for when enough half-hourly data has accumulated
+(the full `gas_model.py --refit` grid takes minutes; this takes
+seconds and reports a profile interval instead of a wandering point):
+
+```bash
+python3 fit_report.py --bright /path/to/bright_merged.csv
+python3 fit_report.py --bright merged.csv --tin tuya.csv --tin-device front
+python3 fit_report.py --self-test        # synthetic known-truth check
+python3 fit_report.py --sample-data /tmp/sample_merged.csv
+```
+
+Input: merged CSV `timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c`
+(blank gas = not yet reported, dropped, never zero). Output:
+`output/fit_report.json` (gitignored; contains daily meter totals —
+private, never commit it or the input CSV), consumed by `gui.py`.
+
+Method: the prior shape (UAa 100, UAf 150, H 800 W/K) scaled by one
+factor, crossed with Ca/Cf/initial-temperature grids; the best few
+combinations at each scale get per-window setpoint coordinate
+descent (scored on the window + 24 h tail; final objective is the
+exact full-series simulation). Uncertainty is the profile: every UA
+whose best objective is within 5% / 10% of the overall best. Status
+stays **preliminary** until >=14 days of gas, >=48 h below 5 C
+outside, a 5% UA interval narrower than 60% of the estimate, and a
+front-room Tin series — the reasons are listed in the JSON and GUI.
+eta 0.90 is always assumed (confounded with capacitances).
+
+Known-truth self-test (21 synthetic cold days, true UA 202 W/K,
+tau_slow 3.8 d, no Tin): recovered UA ~195 W/K with 10% interval
+163-257 W/K, but tau_slow point estimate ~1.1 d with a 5% interval
+spanning ~1-16 d — UA is recoverable from gas+Tout alone, the slow
+tau is not; that needs Tin. Honest intervals, not false precision.
+
+Diagnostic note: on a short, mild, no-Tin dataset the point
+estimate wanders in the flat valley exactly as the refit guard
+predicts, even though the profile starts to exclude very high UA.
+Do not overwrite a stored preliminary fit with such a run, and do
+not install its JSON for the GUI. Refit when the criteria above are
+met — that is the one command at the top of this section. Keep any
+numbers from a real house's meter data out of this repo.

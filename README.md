@@ -10,6 +10,7 @@ BuildingManager is a mathematical/software simulator for intelligent building he
 - `simulator/gui.py` — small local GUI over the scenarios (stdlib only): `python3 simulator/gui.py`, then http://127.0.0.1:8765
 - `simulator/sim.py` — multi-room thermal simulator and control scenarios
 - `simulator/identify.py` — thermal parameter identification
+- `simulator/fit_report.py` — one-command fitted-data pipeline (stdlib only): merged half-hourly meter CSV -> UA/tau fit with profile uncertainty -> `output/fit_report.json` for the GUI
 - `simulator/gas_model.py` — single/front-room gas model fitted to smart-meter data
 - `simulator/gas_model_multiroom.py` — multi-room extension
 - `simulator/bright_fetch.py` — Bright/Glowmarkt half-hourly data fetch (credentials via environment variables only)
@@ -17,7 +18,7 @@ BuildingManager is a mathematical/software simulator for intelligent building he
 - `simulator/README.md` — detailed model notes, equations, limits and usage
 - `docs/buildingmanager-gui.svg` — GUI screenshot above
 
-Generated charts/output and private meter data are not committed. Run the scripts to regenerate them locally.
+Generated charts/output, fit JSON (it contains daily meter totals) and private meter data are not committed (gitignored). Run the scripts to regenerate them locally.
 
 ## Safety
 Advisory/simulation only. Deterministic limits, frost protection and manual override take precedence over any model or LLM suggestion.
