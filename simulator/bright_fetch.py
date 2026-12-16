@@ -7,14 +7,16 @@ ready for identify.py-style UA/C fitting.
 Prepared 15 Dec 2026 while the occupant was signing up for Bright, so the
 only step left is supplying the login (via secure entry / env vars).
 
-Credentials are NEVER stored in this file or on disk by this script:
+Credentials are NEVER stored in this file or on disk by this script.
+Optional env overrides: BUILDINGMANAGER_BRIGHT_APPID (see APP_ID note
+below), BUILDINGMANAGER_LAT / BUILDINGMANAGER_LON (outside-temp area).
     BRIGHT_USERNAME=... BRIGHT_PASSWORD=... python3 bright_fetch.py \
         --from 2026-11-01 --to 2026-12-14 --out output/bright.csv
 
 Glowmarkt API (Bright individual-user doc v1.6, 2 Jul 2020):
   POST https://api.glowmarkt.com/api/v0-1/auth
        headers: Content-Type: application/json,
-                applicationId: b0f1b774-a586-4f72-9edd-27ead8aa7a8d
+                applicationId: <published Bright individual-user applicationId, see APP_ID below>
        body: {"username": ..., "password": ...}  -> {"token": JWT, ...}
        (token expires after ~7 days; this script re-auths each run)
   GET  /api/v0-1/virtualentity            (token + applicationId headers)
@@ -51,8 +53,23 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 API = "https://api.glowmarkt.com/api/v0-1"
-APP_ID = "b0f1b774-a586-4f72-9edd-27ead8aa7a8d"  # Bright individual user
-LAT, LON = 52.4, -4.1  # coastal Wales (approx)
+# Glowmarkt "applicationId" header. This is NOT a personal/account
+# identifier and NOT a credential: it is the single applicationId
+# Glowmarkt publishes in its Bright individual-user API documentation
+# (v1.6, 2 Jul 2020) for every individual Bright user to send, i.e. it
+# identifies the client type ("individual user seeking data retrieval"),
+# not a person, account, meter or location. Account access still
+# requires the user's own username/password (env vars, below) and the
+# JWT returned by /auth. Virtual-entity and resource IDs are personal,
+# so they are never hard-coded here: discover_resources() looks them up
+# at runtime after authentication. Override via the environment only if
+# Glowmarkt ever issues a different applicationId.
+APP_ID = os.environ.get("BUILDINGMANAGER_BRIGHT_APPID", "b0f1b774-a586-4f72-9edd-27ead8aa7a8d")
+# Coarse (town-level, ~0.1 degree) coordinates for outside temperature
+# only -- not a precise location. Set BUILDINGMANAGER_LAT /
+# BUILDINGMANAGER_LON in the environment for a different area.
+LAT = float(os.environ.get("BUILDINGMANAGER_LAT", "52.4"))
+LON = float(os.environ.get("BUILDINGMANAGER_LON", "-4.1"))
 
 
 def http_json(url, headers=None, body=None):
