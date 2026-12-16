@@ -1,0 +1,69 @@
+{
+  "comfort_c": 20.5,
+  "days": 3,
+  "description": "Typical day: the occupant home in the morning, out 09:00-17:00 with the dog home alone, approaching from 16:30, home 17:00. Front door left open 13:00-13:30 (draught test). 3 days.",
+  "door_events": [
+    {
+      "door": "front",
+      "from_hour": 13,
+      "to_hour": 13.5
+    }
+  ],
+  "events": [
+    {
+      "at_hour": 0,
+      "state": "home",
+      "dog_home": true
+    },
+    {
+      "at_hour": 9,
+      "state": "away",
+      "dog_home": true
+    },
+    {
+      "at_hour": 16.5,
+      "state": "approaching",
+      "dog_home": true,
+      "eta_min": 30
+    },
+    {
+      "at_hour": 17,
+      "state": "home",
+      "dog_home": true
+    },
+    {
+      "at_hour": 33,
+      "state": "away",
+      "dog_home": true
+    },
+    {
+      "at_hour": 40.5,
+      "state": "approaching",
+      "dog_home": true,
+      "eta_min": 30
+    },
+    {
+      "at_hour": 41,
+      "state": "home",
+      "dog_home": true
+    },
+    {
+      "at_hour": 57,
+      "state": "away",
+      "dog_home": true
+    },
+    {
+      "at_hour": 64.5,
+      "state": "approaching",
+      "dog_home": true,
+      "eta_min": 30
+    },
+    {
+      "at_hour": 65,
+      "state": "home",
+      "dog_home": true
+    }
+  ],
+  "manual_overrides": [],
+  "name": "day_out_dog_home"
+}
