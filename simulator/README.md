@@ -160,6 +160,21 @@ the fitted model at today's outside temperature. The LLM's job then
 becomes explaining and handling exceptions ("door's been open 40
 min, don't just turn the boiler up"), not doing the arithmetic.
 
+## GUI
+
+```bash
+python3 gui.py            # http://127.0.0.1:8765, opens a browser
+python3 gui.py --port 9000 --no-browser
+```
+
+Single file, standard library only. Pick a scenario, vary days, comfort
+temperature, away setbacks, insulation improvement % (a what-if: longer
+cooling time constant, not a measurement) and tariffs; it runs the smart
+controller and the dumb-timer baseline and charts room temperatures,
+setpoint, outside temperature and heating demand, with a comparison
+table. Same caveats as below: synthetic weather, mock supervisor,
+guessed time constants, placeholder tariffs.
+
 ## How to run it
 
 ```bash

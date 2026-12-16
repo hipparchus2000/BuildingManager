@@ -3,6 +3,7 @@
 BuildingManager is a mathematical/software simulator for intelligent building heating control. Each building learns itself: fit heat-loss (UA) and thermal mass from internal temperatures, half-hourly energy use and outside temperature, with honest uncertainty, then use a deterministic controller with hard safety limits. An LLM may suggest; it never drives the boiler.
 
 ## Contents
+- `simulator/gui.py` — small local GUI over the scenarios (stdlib only): `python3 simulator/gui.py`, then http://127.0.0.1:8765
 - `simulator/sim.py` — multi-room thermal simulator and control scenarios
 - `simulator/identify.py` — thermal parameter identification
 - `simulator/gas_model.py` — single/front-room gas model fitted to smart-meter data
