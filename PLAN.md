@@ -31,7 +31,7 @@ crates/bm-desktop/   Windows/Mac/Linux binary
   local web UI       serves the wizard + dashboard on the home LAN;
                      the phone browser is the first phone client
 apps/mobile/         iOS + Android (see its README)
-simulator/           existing Python research simulator (reference model)
+scenarios/           example presence/heating scenarios (JSON)
 ```
 
 Why this shape:
@@ -93,8 +93,8 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
 - Housing-stock priors by age band (pre-1930 solid wall → post-2010).
 - Gas combi/system boiler, oil (off-gas), heat pump COP curves, storage
   heaters / Economy 7-style tariffs as first-class heating types.
-- Smart-meter half-hourly import (Bright/Glowmarkt first — already working
-  in `simulator/bright_fetch.py`; supplier APIs after).
+- Smart-meter half-hourly import (Bright/Glowmarkt first — proven in the
+  retired Python prototype, to be ported in slice 3; supplier APIs after).
 
 ## Roadmap
 
@@ -110,7 +110,7 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
       same core; push notifications ("house cold, dog home").
 - [ ] Slice 5: thermostat integrations (read-only first), opt-in control,
       signed desktop installers (Windows/macOS/Linux), auto-update.
-- [ ] Later: multi-room model port from `simulator/`, LLM supervisor
+- [ ] Later: multi-room model (Python prototype retired 17 Dec 2026, in git history), LLM supervisor
       suggestions (bounded, logged), other countries.
 
 ## Safety & honesty rules (non-negotiable)
