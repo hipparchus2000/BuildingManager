@@ -4,3 +4,5 @@ output/
 data/
 *.csv
 .env
+target/
+buildingmanager-settings.txt

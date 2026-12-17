@@ -1,0 +1,120 @@
+# BuildingManager — product plan (UK first)
+
+Jeff's direction, 17 Dec 2026: make the building simulator easy for ordinary
+people to use on their own houses. Rust app for Windows / Mac / Linux, phone
+app for **iOS and Android both**, onboarding wizard + settings, UK only
+initially, postcode drives the weather.
+
+## The idea in one line
+
+Each house learns itself. A 5-minute wizard gives a rough prior model of the
+house; 1–2 weeks of advisory-only learning (temperatures + smart-meter energy
++ outside weather from the postcode) fits its real heat-loss (UA) and thermal
+mass (C) with honest uncertainty; only then does it offer control, through a
+deterministic controller with hard safety limits. An LLM may suggest; it never
+drives the boiler. Manual override and frost protection always win.
+
+## Shape of the product
+
+One shared Rust core, three shells. No logic duplicated per platform.
+
+```
+crates/bm-core/      pure Rust, zero dependencies
+  postcode           UK postcode parse/normalise/validate
+  profile            house/heating/occupancy/tariff model + UA/C priors
+  wizard             onboarding step machine (same steps every shell)
+  thermal            single-zone model + UA/C least-squares identification
+  controller         deterministic, clamped 12–22 °C, anti-short-cycle
+  weather            postcodes.io + Open-Meteo URL builders / parsers
+crates/bm-desktop/   Windows/Mac/Linux binary
+  CLI wizard         terminal onboarding, saves settings
+  local web UI       serves the wizard + dashboard on the home LAN;
+                     the phone browser is the first phone client
+apps/mobile/         iOS + Android (see its README)
+simulator/           existing Python research simulator (reference model)
+```
+
+Why this shape:
+
+- **Desktop first, always-on.** The house model, learning loop and (later)
+  boiler/sensor links want a machine that stays in the house. One static Rust
+  binary, no installer dependencies, runs on an old laptop or a Pi-class box.
+- **Phone as companion, both platforms from day one.** Slice 1 ships an
+  installable PWA (Add to Home Screen on iOS and Android) served by the
+  desktop, so both phones work immediately with no app-store gate. Native
+  shells (Tauri Mobile, sharing `bm-core`) follow once the wizard/settings
+  surface settles — same core, same screens, store builds for both.
+- **Zero-dependency core.** Fits the LenaOS lesson: no library bloat, the
+  model maths is small, and the core compiles anywhere (desktop, phone,
+  WASM, embedded) unchanged.
+
+## Onboarding wizard (the easy part)
+
+Plain-English steps, sensible defaults, every answer editable later in
+Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
+"how fast your house loses heat", learned automatically).
+
+1. **Postcode** — weather location (postcodes.io → lat/lon → Open-Meteo
+   forecast/history), tariff region hint. UK validation; full postcode stays
+   on the device, only coordinates go to the weather service.
+2. **House** — type (detached/semi/terrace/flat/bungalow), age band,
+   bedrooms, floor area if known (estimated from bedrooms if not).
+3. **Walls & insulation** — solid/cavity/insulated, loft insulation,
+   double glazing. Sets the prior heat-loss.
+4. **Heating** — gas boiler / oil / heat pump / electric storage / direct
+   electric; thermostat type (none/basic timer/smart — Nest/Hive/tado…);
+   radiators or underfloor.
+5. **People & pets** — usual occupancy pattern, dog/cat home alone,
+   comfort temperature, night setback, holiday frost setting.
+6. **Tariff** — p/kWh + standing charge, or "use UK average for now";
+   smart meter? (later: Bright/Glowmarkt or Octopus-style API import).
+7. **Sensors (optional)** — room temperature sensors if they have them;
+   none is fine, learning just takes longer and says so.
+8. **Review** — "here's your house as we understand it", estimated heat
+   loss, expected learning period, advisory-only promise. Start learning.
+
+## Learning, then control (the honest part)
+
+- **Days 1–14: advisory only.** The app predicts ("house will be 17 °C when
+  you get home; starting heat at 16:20 gets 20 °C by 17:00") and scores
+  itself against reality. Fit quality and uncertainty shown in plain words:
+  "still learning — estimates ±30%" → "knows your house — ±8%".
+- **Control is opt-in**, per house, only via supported thermostat APIs or a
+  relay the user fitted; hard limits 12–22 °C, max setback, 30-min
+  anti-short-cycle, door-open does not raise setpoint, manual override wins
+  for 2 hours, everything logged and explainable ("why did it do that?").
+- **Privacy:** data stays in the house by default. Weather fetch sends
+  coordinates only. No account needed for local use. Export/delete in
+  Settings.
+
+## UK-first specifics
+
+- Postcode → weather + region; °C, p/kWh, £; Europe/London clock changes.
+- Housing-stock priors by age band (pre-1930 solid wall → post-2010).
+- Gas combi/system boiler, oil (off-gas), heat pump COP curves, storage
+  heaters / Economy 7-style tariffs as first-class heating types.
+- Smart-meter half-hourly import (Bright/Glowmarkt first — already working
+  in `simulator/bright_fetch.py`; supplier APIs after).
+
+## Roadmap
+
+- [x] **Slice 1 (17 Dec 2026):** plan; `bm-core` (postcode, profile+priors,
+      wizard machine, thermal model + UA/C fit, safety controller, weather
+      URLs/parsers) with tests; `bm-desktop` CLI wizard + LAN web UI/PWA
+      (iOS + Android installable); settings saved locally.
+- [ ] Slice 2: live weather fetch wired end-to-end (postcode → forecast in
+      dashboard), 7-day advisory predictions vs dumb-timer baseline.
+- [ ] Slice 3: learning loop — import half-hourly meter CSV / Bright,
+      room-temp logging, UA/C refit with uncertainty, "knows your house" %.
+- [ ] Slice 4: native phone shells (Tauri Mobile iOS + Android) over the
+      same core; push notifications ("house cold, dog home").
+- [ ] Slice 5: thermostat integrations (read-only first), opt-in control,
+      signed desktop installers (Windows/macOS/Linux), auto-update.
+- [ ] Later: multi-room model port from `simulator/`, LLM supervisor
+      suggestions (bounded, logged), other countries.
+
+## Safety & honesty rules (non-negotiable)
+
+Advisory first; deterministic limits; frost protection; manual override
+wins; uncertainty always shown; estimates labelled as estimates; the LLM
+never drives the boiler.

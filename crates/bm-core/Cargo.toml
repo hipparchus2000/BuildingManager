@@ -1,0 +1,6 @@
+[package]
+name = "bm-core"
+version = "0.1.0"
+edition = "2021"
+description = "BuildingManager shared core: UK postcode, house profile, onboarding wizard, thermal model, safety controller. Zero dependencies."
+license = "MIT"
