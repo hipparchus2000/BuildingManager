@@ -26,6 +26,13 @@ crates/bm-core/      pure Rust, zero dependencies
                      standing charge, dated UK price-cap defaults
   wizard             onboarding step machine (same steps every shell)
   thermal            single-zone model + UA/C least-squares identification
+  multiroom          multi-room model (slice 9a): one node per room
+                     (own UA/C, radiator share, internal gains,
+                     reporting setpoint), inter-room coupling
+                     conductance, whole-house split preserving
+                     total UA/C, exact steady state, energy
+                     accounting, frost-risk summary; assumed
+                     splits, whole-house stays the default
   controller         deterministic, clamped 12–22 °C, anti-short-cycle
   weather            postcodes.io + Open-Meteo URL builders / parsers,
                      forecast + daily summaries, synthetic fallback
@@ -67,6 +74,9 @@ crates/bm-desktop/   Windows/Mac/Linux binary
   --check-observed   validate an observed export + preview the
                      heating-failure check; records nothing
   --sample-observed  fresh synthetic observed export ending now
+  --rooms            multi-room view: assumed room split of the
+                     whole-house model, synthetic week, ±uncertainty
+  --sample-rooms     sample multi-room scenario JSON
   --sample-csv       synthetic known-truth meter data (no account needed)
   --sample-room-csv  matching synthetic room-temperature log
   local web UI       serves the wizard + dashboard on the home LAN;
@@ -291,8 +301,41 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
       signing certificates/accounts and any real-hardware testing are
       Jeff's decisions/purchases — nothing to do here until he
       restarts it.
-- [ ] Later: multi-room model (Python prototype retired 17 Dec 2026, in git history), LLM supervisor
-      suggestions (bounded, logged), other countries.
+- [x] **Slice 9a (18 Dec 2026):** multi-room thermal model — the
+      "Later" item that needs nobody, ported in idea from the retired
+      Python prototype (`gas_model_multiroom.py`, in git history; not
+      resurrected). Pure in `bm-core`: one node per room (own UA/C,
+      radiator share of total heat, constant internal gains, setpoint
+      as reporting reference only), inter-room coupling conductance,
+      `split_whole_house` preserving total UA/C exactly (house shares
+      must sum to 1), sample house (front/kitchen/two bedrooms, the
+      prototype's assumed shares/couplings), simulation over an
+      outdoor + heating series with stability sub-stepping and exact
+      energy accounting (stored = heating + gains − external loss;
+      coupling only redistributes), exact steady-state solver,
+      per-room summaries with frost-risk identification, UA-scaling
+      uncertainty lens. Honest scope: one node per room (prototype had
+      air+fabric states), room parameters are assumed splits — with
+      whole-house meter data alone they are not identifiable, and
+      outputs carry the whole-house uncertainty. Whole-house
+      single-zone behaviour remains the default everywhere (advisory,
+      alerts, learning untouched; one-room model matches it step for
+      step in tests). Surfaced as `--rooms` (assumed split of fitted
+      or prior model, synthetic-weather week, front-room thermostat
+      on the dumb timer, end-temperature range re-running the
+      thermostat at ±uncertainty heat loss) and `--sample-rooms`;
+      committed example `scenarios/multi_room_example.json`
+      (descriptive only, nothing parses it back yet). Known-truth
+      tests: two-room analytic steady state (26.67/13.33 °C) reached
+      by simulation, unheated room lags, coupling direction, energy
+      conservation, frost-risk spare room, validation refusals.
+      45 core + 3 desktop tests. Advisory only; nothing is switched,
+      no vendor/control code. Per-room fitting waits for per-room
+      temperature series (sensors/exports) — a later slice, not
+      started here.
+- [ ] Later: per-room parameter fitting (needs per-room temperature
+      series), LLM supervisor suggestions (bounded, logged), other
+      countries.
 
 ## Safety & honesty rules (non-negotiable)
 

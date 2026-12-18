@@ -44,6 +44,12 @@
 //!                              write a fresh synthetic observed export
 //!                              (.json for JSON) ending now
 //!   buildingmanager --demo     advisory demo on synthetic weather, no setup
+//!   buildingmanager --rooms    multi-room view (slice 9a): front room /
+//!                              kitchen / bedrooms as an assumed split of
+//!                              the whole-house model, synthetic week;
+//!                              advisory only, uncertainty shown
+//!   buildingmanager --sample-rooms [file]
+//!                              write the sample multi-room scenario JSON
 //!
 //! Settings live in `buildingmanager-settings.txt` next to the binary's
 //! working directory (override with BUILDINGMANAGER_SETTINGS). Advisory
@@ -62,6 +68,8 @@ fn main() {
             serve(port);
         }
         Some("--demo") => demo(),
+        Some("--rooms") => rooms_cli(),
+        Some("--sample-rooms") => sample_rooms_cli(args.get(2).map(|s| s.as_str())),
         Some("--tariff") => tariff_cli(),
         Some("--alerts") => alerts_cli(&args[2..]),
         Some("--check-observed") => check_observed_cli(args.get(2).map(|s| s.as_str())),
@@ -83,7 +91,7 @@ fn main() {
             bright_fetch_cli(&profile, days.clamp(1, 366));
         }
         Some("--help") | Some("-h") => {
-            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --tariff   tariff in use + dated UK price-cap defaults\n  buildingmanager --alerts [postcode] [--observed <file>]   house-cold/dog-home/frost alert check (records sent alerts, anti-nag); observed export adds the heating-failure check\n  buildingmanager --check-observed <file>   validate a read-only observed CSV/JSON export (timestamp_utc,indoor_c,heating_on,fuel_kwh) and preview the heating-failure check\n  buildingmanager --sample-observed [file]   write a fresh synthetic observed export ending now (.json for JSON)\n  buildingmanager --demo    advisory demo, synthetic weather");
+            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --tariff   tariff in use + dated UK price-cap defaults\n  buildingmanager --alerts [postcode] [--observed <file>]   house-cold/dog-home/frost alert check (records sent alerts, anti-nag); observed export adds the heating-failure check\n  buildingmanager --check-observed <file>   validate a read-only observed CSV/JSON export (timestamp_utc,indoor_c,heating_on,fuel_kwh) and preview the heating-failure check\n  buildingmanager --sample-observed [file]   write a fresh synthetic observed export ending now (.json for JSON)\n  buildingmanager --demo    advisory demo, synthetic weather\n  buildingmanager --rooms    multi-room view (assumed room split, synthetic week, advisory only)\n  buildingmanager --sample-rooms [file]   write sample multi-room scenario JSON");
         }
         _ => wizard_cli(),
     }
@@ -802,6 +810,155 @@ fn sample_observed_cli(path: Option<&str>) {
     match std::fs::write(path, text) {
         Ok(()) => println!(
             "Wrote synthetic observed export to {path}: thermostat calling for heat for 3 h ending now, indoors falling 17.0 to 15.2 °C, near-zero fuel — the heating-failure prompt-to-check signature. It is not a real house.\nTry it: buildingmanager --check-observed {path}"
+        ),
+        Err(e) => println!("Could not write {path} ({e})."),
+    }
+}
+
+/// `--rooms` (slice 9a): multi-room view of the house — front room
+/// (thermostat), kitchen, two bedrooms as an *assumed* split of the
+/// whole-house model (fitted if a learned model exists, else the
+/// wizard prior), over a synthetic-weather week on the dumb timer.
+/// Advisory only; room setpoints are reporting references, nothing is
+/// switched, and per-room figures carry the whole-house uncertainty
+/// because no per-room data have been measured.
+fn rooms_cli() {
+    let (profile, is_saved) = load_profile(None);
+    let learned = load_learned();
+    let (model, learning) = match &learned {
+        Some(l) => (l.model, l.learning_state()),
+        None => (
+            ThermalModel::from_profile(&profile),
+            LearningState::prior_only(),
+        ),
+    };
+    println!(
+        "Multi-room view ({}) — synthetic weather week, dumb timer 06:00–09:00 / 15:30–22:30.",
+        if is_saved {
+            "your saved house"
+        } else {
+            "example house — run the wizard to set up yours"
+        }
+    );
+    print!(
+        "{}",
+        rooms_demo_text(&profile, &model, learning.uncertainty_pct, &learning.label)
+    );
+}
+
+fn rooms_demo_text(
+    profile: &HouseProfile,
+    whole: &ThermalModel,
+    uncertainty_pct: f64,
+    uncertainty_label: &str,
+) -> String {
+    let mut model = MultiRoomModel::sample_house(whole);
+    model.rooms[0].setpoint_c = Some(profile.comfort_c);
+    let forecast = synthetic_forecast();
+    let outdoor: Vec<f64> = forecast.hourly.iter().map(|h| h.temp_c).collect();
+    let initial = vec![profile.night_setback_c; model.rooms.len()];
+    // Heating input: thermostat in the front room on the dumb timer
+    // (comfort in timer windows, night setback otherwise), throttled
+    // like the advisory so an hour cannot overshoot the target; the
+    // total is then split between radiators by fixed assumed shares.
+    // The thermostat loop is re-run per uncertainty variant — a real
+    // thermostat throttles, so holding heat input fixed at the bounds
+    // would overstate the temperature spread.
+    let run = |variant: &MultiRoomModel| -> Result<MultiRoomSimulation, String> {
+        let mut heating_w = Vec::with_capacity(outdoor.len());
+        let mut temps = initial.clone();
+        for (h, t_out) in forecast.hourly.iter().zip(&outdoor) {
+            let target = if dumb_timer_heating_expected(h.hour_of_day()) {
+                profile.comfort_c
+            } else {
+                profile.night_setback_c
+            };
+            let front = temps[0];
+            let q = if front > target + 0.1 {
+                0.0
+            } else {
+                (variant.total_ua_w_per_k() * (target - t_out)
+                    + whole.c_j_per_k * (target - front).max(0.0) / 3600.0)
+                    .clamp(0.0, profile.heating.typical_output_watts())
+            };
+            heating_w.push(q);
+            temps = variant.step(&temps, *t_out, q, 1.0)?;
+        }
+        variant.simulate(&initial, &outdoor, &heating_w, 1.0)
+    };
+    let sim = match run(&model) {
+        Ok(s) => s,
+        Err(e) => return format!("Multi-room simulation refused: {e}\n"),
+    };
+    let u = (uncertainty_pct / 100.0).clamp(0.0, 0.95);
+    let end_at = |factor: f64| -> Vec<f64> {
+        run(&model.with_ua_scale(factor))
+            .map(|s| s.temps_c.last().cloned().unwrap_or_default())
+            .unwrap_or_default()
+    };
+    let end_low_ua = end_at(1.0 - u); // less heat loss: warmer end
+    let end_high_ua = end_at(1.0 + u); // more heat loss: colder end
+    let summaries = model.summarise(&sim, profile.alerts.frost_threshold_c);
+    let mut out = format!(
+        "Whole-house model split into rooms (heat loss {:.0} W/K, thermal mass {:.0} MJ/K):\n",
+        whole.ua_w_per_k,
+        whole.c_j_per_k / 1.0e6
+    );
+    out.push_str(&format!(
+        "{:<12} {:>7} {:>7} {:>7} {:>16} {:>14} {}\n",
+        "room", "min °C", "max °C", "end °C", "end range °C", "h below setpt", ""
+    ));
+    for (i, s) in summaries.iter().enumerate() {
+        out.push_str(&format!(
+            "{:<12} {:>7.1} {:>7.1} {:>7.1} {:>7.1}–{:<8.1} {:>14} {}\n",
+            s.name,
+            s.min_c,
+            s.max_c,
+            s.final_c,
+            end_high_ua.get(i).copied().unwrap_or(f64::NAN),
+            end_low_ua.get(i).copied().unwrap_or(f64::NAN),
+            s.hours_below_setpoint
+                .map(|h| format!("{h:.0}"))
+                .unwrap_or_else(|| "—".to_string()),
+            if s.frost_risk {
+                format!(
+                    "FROST RISK (at/below {:.0} °C for {:.0} h)",
+                    profile.alerts.frost_threshold_c, s.hours_at_or_below_frost_c
+                )
+            } else {
+                String::new()
+            }
+        ));
+    }
+    out.push_str(&format!(
+        "Heat delivered over the week: {:.0} kWh of heat (~{:.0} kWh of {} at assumed efficiency). Estimate.\n",
+        sim.heating_kwh,
+        sim.heating_kwh / profile.heating.efficiency(),
+        profile.heating.fuel_name()
+    ));
+    out.push_str(&format!(
+        "Uncertainty: {uncertainty_label}; end range re-runs the front-room thermostat with whole-house heat loss ±{uncertainty_pct:.0}%.\n"
+    ));
+    out.push_str(
+        "Room shares, radiator shares and internal-wall coupling are assumed, not measured — \
+         fitting rooms separately needs per-room temperature series. The whole-house model \
+         remains the default for advice and alerts. Advisory only: nothing is switched.\n",
+    );
+    out
+}
+
+/// `--sample-rooms [file]`: write the sample multi-room scenario JSON
+/// (assumed split of the current whole-house model) to inspect/edit.
+fn sample_rooms_cli(path: Option<&str>) {
+    let path = path.unwrap_or("buildingmanager-sample-rooms.json");
+    let (profile, _) = load_profile(None);
+    let model = match load_learned() {
+        Some(l) => l.model,
+        None => ThermalModel::from_profile(&profile),
+    };
+    match std::fs::write(path, sample_multi_room_scenario_json(&model)) {
+        Ok(()) => println!(
+            "Wrote sample multi-room scenario to {path}: front room, kitchen, two bedrooms as an assumed split of the whole-house model (not measured per room). Descriptive example — nothing parses it back yet.\nSee the simulation: buildingmanager --rooms"
         ),
         Err(e) => println!("Could not write {path} ({e})."),
     }
@@ -2054,5 +2211,24 @@ mod bright_tests {
         }
         std::env::remove_var("BUILDINGMANAGER_BRIGHT");
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod rooms_tests {
+    use super::*;
+
+    #[test]
+    fn rooms_demo_text_labels_assumptions_and_uncertainty() {
+        let profile = example_profile();
+        let model = ThermalModel::from_profile(&profile);
+        let text = rooms_demo_text(&profile, &model, 30.0, &LearningState::prior_only().label);
+        for name in ["Front room", "Kitchen", "Bedroom 1", "Bedroom 2"] {
+            assert!(text.contains(name), "{text}");
+        }
+        assert!(text.contains("assumed, not measured"), "{text}");
+        assert!(text.contains("±30%"), "{text}");
+        assert!(text.contains("nothing is switched"), "{text}");
+        assert!(sample_multi_room_scenario_json(&model).contains("multi_room_example"));
     }
 }

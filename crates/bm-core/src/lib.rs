@@ -930,6 +930,533 @@ pub fn fit_ua_c(
     ))
 }
 
+// ------------------------------------------------------------- multi-room
+//
+// Slice 9a: the multi-room model, ported in idea (not code) from the
+// retired Python prototype (`gas_model_multiroom.py`, removed 17 Dec
+// 2026, in git history). The whole-house single-zone model above stays
+// the default everywhere — advisory, alerts and the learning loop are
+// untouched. This is an additional, opt-in lens: one thermal node per
+// room, each with its own external heat loss (UA) and thermal mass
+// (C), coupled to neighbouring rooms by a conductance (internal
+// walls/doors), heated by a fixed radiator share of the total heat
+// input, plus optional constant internal gains (cooking, people).
+//
+// Honest simplifications vs the Python prototype, stated rather than
+// hidden: one node per room (the prototype had separate air + fabric
+// states per room), and per-room parameters are *assumed splits* of
+// the whole-house fit/prior — nothing here is measured per room yet,
+// and with only whole-house meter data the room split is not
+// identifiable. Per-room temperature series would be needed to fit
+// room parameters; until then every output is an estimate carrying
+// the whole-house uncertainty. Advisory only: a room setpoint here is
+// a reporting reference (hours below it), never a control output —
+// nothing is switched, and the deterministic controller above is
+// unchanged.
+
+/// One room as a single thermal node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Room {
+    pub name: String,
+    /// External heat-loss coefficient to outside, W/K. May be 0 for a
+    /// purely internal room (it then only exchanges heat with neighbours).
+    pub ua_w_per_k: f64,
+    /// Thermal mass, J/K. Must be positive.
+    pub c_j_per_k: f64,
+    /// Share of total heating output delivered to this room (radiator
+    /// share). Shares are normalised in simulation, so they need not
+    /// sum to exactly 1; 0 means no radiator / radiator off.
+    pub heating_share: f64,
+    /// Constant internal gains, W (cooking, occupants, appliances).
+    /// An assumed average, not a measurement.
+    pub internal_gain_w: f64,
+    /// Reporting reference only: hours below this are summarised.
+    /// Never drives heating in this slice.
+    pub setpoint_c: Option<f64>,
+}
+
+/// Heat exchange between two rooms through internal walls/doors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoomCoupling {
+    pub a: usize,
+    pub b: usize,
+    /// Conductance, W/K. Heat flows from the warmer room to the colder.
+    pub conductance_w_per_k: f64,
+}
+
+/// A house as coupled room nodes. Construct, then `validate` (every
+/// simulation entry point validates first and refuses bad input with a
+/// plain-English reason rather than producing silent nonsense).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiRoomModel {
+    pub rooms: Vec<Room>,
+    pub couplings: Vec<RoomCoupling>,
+}
+
+/// How one room takes its share of a whole-house model. `house_share`
+/// splits both UA and C (so room time constants start equal to the
+/// whole house's); heating share and setpoint are separate because
+/// radiators are rarely sized exactly to room losses — that mismatch
+/// is precisely why bedrooms undershoot and kitchens overshoot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomShare {
+    pub name: String,
+    pub house_share: f64,
+    pub heating_share: f64,
+    pub internal_gain_w: f64,
+    pub setpoint_c: Option<f64>,
+}
+
+/// Result of a multi-room simulation over a step series.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiRoomSimulation {
+    /// Room temperatures at each step boundary: `temps_c[0]` is the
+    /// initial state, `temps_c[k + 1]` after step `k`. Inner vectors
+    /// are in room order.
+    pub temps_c: Vec<Vec<f64>>,
+    pub dt_hours: f64,
+    /// Energy accounting over the whole run, kWh of heat. Conservation:
+    /// `stored_change_kwh ≈ heating_kwh + gains_kwh − external_loss_kwh`
+    /// (coupling moves heat between rooms; it creates/destroys none).
+    pub heating_kwh: f64,
+    pub gains_kwh: f64,
+    /// Heat lost to outside; negative if outside was warmer than inside.
+    pub external_loss_kwh: f64,
+    pub stored_change_kwh: f64,
+}
+
+/// Per-room summary of a simulation, for display and frost checks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomSummary {
+    pub name: String,
+    pub initial_c: f64,
+    pub final_c: f64,
+    pub min_c: f64,
+    pub max_c: f64,
+    /// Hours (step-end samples × dt) below the room's setpoint, if set.
+    pub hours_below_setpoint: Option<f64>,
+    /// Hours at or below the frost threshold used for the summary.
+    pub hours_at_or_below_frost_c: f64,
+    /// True if the room reached the frost threshold at any sample.
+    pub frost_risk: bool,
+}
+
+impl MultiRoomModel {
+    pub fn total_ua_w_per_k(&self) -> f64 {
+        self.rooms.iter().map(|r| r.ua_w_per_k).sum()
+    }
+    pub fn total_c_j_per_k(&self) -> f64 {
+        self.rooms.iter().map(|r| r.c_j_per_k).sum()
+    }
+
+    /// Split a whole-house model (prior or fitted) into rooms. The
+    /// split preserves total UA and total C exactly; house shares must
+    /// sum to 1 (within 1e-6) so nothing is silently invented or lost.
+    pub fn split_whole_house(
+        whole: &ThermalModel,
+        shares: &[RoomShare],
+        couplings: Vec<RoomCoupling>,
+    ) -> Result<MultiRoomModel, String> {
+        if !whole.ua_w_per_k.is_finite()
+            || !whole.c_j_per_k.is_finite()
+            || whole.ua_w_per_k < 0.0
+            || whole.c_j_per_k <= 0.0
+        {
+            return Err("whole-house model has invalid UA/C".to_string());
+        }
+        let total_share: f64 = shares.iter().map(|s| s.house_share).sum();
+        if shares.is_empty() || (total_share - 1.0).abs() > 1e-6 {
+            return Err(format!(
+                "room house shares must sum to 1 (got {total_share:.4})"
+            ));
+        }
+        let rooms = shares
+            .iter()
+            .map(|s| Room {
+                name: s.name.clone(),
+                ua_w_per_k: whole.ua_w_per_k * s.house_share,
+                c_j_per_k: whole.c_j_per_k * s.house_share,
+                heating_share: s.heating_share,
+                internal_gain_w: s.internal_gain_w,
+                setpoint_c: s.setpoint_c,
+            })
+            .collect();
+        let model = MultiRoomModel { rooms, couplings };
+        model.validate()?;
+        Ok(model)
+    }
+
+    /// Synthetic sample house: front room (thermostat), kitchen and two
+    /// bedrooms — the retired prototype's room set and assumed radiator
+    /// shares/couplings, as a split of whatever whole-house model is
+    /// passed in. Assumed, not measured; labelled as such wherever shown.
+    pub fn sample_house(whole: &ThermalModel) -> MultiRoomModel {
+        let share = |name: &str, house: f64, heating: f64, gain: f64, setpoint: f64| RoomShare {
+            name: name.to_string(),
+            house_share: house,
+            heating_share: heating,
+            internal_gain_w: gain,
+            setpoint_c: Some(setpoint),
+        };
+        // Indices: 0 front, 1 kitchen, 2 bedroom 1, 3 bedroom 2.
+        let coupling = |a: usize, b: usize, g: f64| RoomCoupling {
+            a,
+            b,
+            conductance_w_per_k: g,
+        };
+        MultiRoomModel::split_whole_house(
+            whole,
+            &[
+                share("Front room", 0.34, 0.38, 60.0, 20.5),
+                share("Kitchen", 0.22, 0.18, 120.0, 20.0),
+                share("Bedroom 1", 0.22, 0.22, 20.0, 18.0),
+                share("Bedroom 2", 0.22, 0.22, 20.0, 18.0),
+            ],
+            vec![
+                coupling(0, 1, 80.0),
+                coupling(0, 2, 40.0),
+                coupling(0, 3, 40.0),
+                coupling(1, 2, 20.0),
+                coupling(1, 3, 20.0),
+                coupling(2, 3, 30.0),
+            ],
+        )
+        .expect("sample house shares sum to 1")
+    }
+
+    /// Same rooms with every external UA scaled — the uncertainty lens:
+    /// run at (1 − u) and (1 + u) to bracket room temperatures at the
+    /// whole-house uncertainty u. Coupling is left unscaled (internal
+    /// walls are not what the meter fit is uncertain about).
+    pub fn with_ua_scale(&self, factor: f64) -> MultiRoomModel {
+        let mut m = self.clone();
+        for room in &mut m.rooms {
+            room.ua_w_per_k *= factor;
+        }
+        m
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.rooms.is_empty() {
+            return Err("multi-room model has no rooms".to_string());
+        }
+        for (i, room) in self.rooms.iter().enumerate() {
+            if room.name.trim().is_empty() {
+                return Err(format!("room {i} has no name"));
+            }
+            if self.rooms[..i].iter().any(|r| r.name == room.name) {
+                return Err(format!("duplicate room name '{}'", room.name));
+            }
+            if !room.ua_w_per_k.is_finite() || room.ua_w_per_k < 0.0 {
+                return Err(format!("room '{}' has invalid UA", room.name));
+            }
+            if !room.c_j_per_k.is_finite() || room.c_j_per_k <= 0.0 {
+                return Err(format!("room '{}' has invalid thermal mass", room.name));
+            }
+            if !room.heating_share.is_finite() || room.heating_share < 0.0 {
+                return Err(format!("room '{}' has invalid heating share", room.name));
+            }
+            if !room.internal_gain_w.is_finite() || room.internal_gain_w < 0.0 {
+                return Err(format!("room '{}' has invalid internal gains", room.name));
+            }
+            if let Some(sp) = room.setpoint_c {
+                if !sp.is_finite() {
+                    return Err(format!("room '{}' has invalid setpoint", room.name));
+                }
+            }
+        }
+        for (i, c) in self.couplings.iter().enumerate() {
+            if c.a >= self.rooms.len() || c.b >= self.rooms.len() {
+                return Err("coupling refers to a room that does not exist".to_string());
+            }
+            if c.a == c.b {
+                return Err(format!(
+                    "room '{}' cannot be coupled to itself",
+                    self.rooms[c.a].name
+                ));
+            }
+            if !c.conductance_w_per_k.is_finite() || c.conductance_w_per_k < 0.0 {
+                return Err("coupling conductance must be zero or more".to_string());
+            }
+            let dup = self.couplings[..i]
+                .iter()
+                .any(|o| (o.a == c.a && o.b == c.b) || (o.a == c.b && o.b == c.a));
+            if dup {
+                return Err(format!(
+                    "duplicate coupling between '{}' and '{}'",
+                    self.rooms[c.a].name, self.rooms[c.b].name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Advance all rooms by `dt_hours` at constant outside temperature
+    /// and total heating output (split by normalised radiator shares).
+    /// Explicit Euler with internal sub-stepping so a coarse caller
+    /// step (e.g. hourly forecast) stays stable for small/fast rooms.
+    pub fn step(
+        &self,
+        temps_c: &[f64],
+        t_out_c: f64,
+        total_heating_w: f64,
+        dt_hours: f64,
+    ) -> Result<Vec<f64>, String> {
+        let sim = self.simulate(temps_c, &[t_out_c], &[total_heating_w], dt_hours)?;
+        Ok(sim.temps_c.into_iter().nth(1).unwrap_or_default())
+    }
+
+    /// Simulate over a forecast horizon: one outside temperature and
+    /// one total heating output per step, each step `dt_hours` long.
+    pub fn simulate(
+        &self,
+        initial_c: &[f64],
+        outdoor_c: &[f64],
+        heating_w: &[f64],
+        dt_hours: f64,
+    ) -> Result<MultiRoomSimulation, String> {
+        self.validate()?;
+        if initial_c.len() != self.rooms.len() {
+            return Err(format!(
+                "expected {} initial room temperatures, got {}",
+                self.rooms.len(),
+                initial_c.len()
+            ));
+        }
+        if outdoor_c.len() != heating_w.len() {
+            return Err(format!(
+                "outside series ({} steps) and heating series ({} steps) differ in length",
+                outdoor_c.len(),
+                heating_w.len()
+            ));
+        }
+        if !dt_hours.is_finite() || dt_hours <= 0.0 {
+            return Err("step length must be a positive number of hours".to_string());
+        }
+        if initial_c
+            .iter()
+            .chain(outdoor_c)
+            .chain(heating_w)
+            .any(|v| !v.is_finite())
+        {
+            return Err("temperatures and heating must be finite numbers".to_string());
+        }
+        if heating_w.iter().any(|q| *q < 0.0) {
+            return Err("heating output cannot be negative".to_string());
+        }
+        let share_total: f64 = self.rooms.iter().map(|r| r.heating_share).sum();
+        if share_total <= 0.0 && heating_w.iter().any(|q| *q > 0.0) {
+            return Err("heating is on but no room has a radiator share to receive it".to_string());
+        }
+        // Sub-step so dt <= 0.2 * fastest room time constant (external
+        // loss + all couplings), keeping explicit Euler stable/accurate.
+        let mut min_tau_h = f64::INFINITY;
+        for (i, room) in self.rooms.iter().enumerate() {
+            let g: f64 = room.ua_w_per_k
+                + self
+                    .couplings
+                    .iter()
+                    .filter(|c| c.a == i || c.b == i)
+                    .map(|c| c.conductance_w_per_k)
+                    .sum::<f64>();
+            if g > 0.0 {
+                min_tau_h = min_tau_h.min(room.c_j_per_k / g / 3600.0);
+            }
+        }
+        let substeps = if min_tau_h.is_finite() {
+            ((dt_hours / (0.2 * min_tau_h)).ceil() as usize).clamp(1, 100_000)
+        } else {
+            1
+        };
+        let sub_dt_h = dt_hours / substeps as f64;
+        let mut temps: Vec<f64> = initial_c.to_vec();
+        let mut trajectory = vec![temps.clone()];
+        let (mut heating_kwh, mut gains_kwh, mut external_loss_kwh) = (0.0, 0.0, 0.0);
+        for step in 0..outdoor_c.len() {
+            let t_out = outdoor_c[step];
+            let q_total = heating_w[step];
+            for _ in 0..substeps {
+                // Energy accounting at sub-step start temperatures makes
+                // conservation exact for the Euler update below.
+                heating_kwh += q_total * sub_dt_h / 1000.0;
+                let mut next = temps.clone();
+                for (i, room) in self.rooms.iter().enumerate() {
+                    let q_room = if share_total > 0.0 {
+                        q_total * room.heating_share / share_total
+                    } else {
+                        0.0
+                    };
+                    let external_w = room.ua_w_per_k * (temps[i] - t_out);
+                    let mut coupling_w = 0.0;
+                    for c in &self.couplings {
+                        if c.a == i {
+                            coupling_w += c.conductance_w_per_k * (temps[i] - temps[c.b]);
+                        } else if c.b == i {
+                            coupling_w += c.conductance_w_per_k * (temps[i] - temps[c.a]);
+                        }
+                    }
+                    gains_kwh += room.internal_gain_w * sub_dt_h / 1000.0;
+                    external_loss_kwh += external_w * sub_dt_h / 1000.0;
+                    next[i] = temps[i]
+                        + sub_dt_h
+                            * 3600.0
+                            * (q_room + room.internal_gain_w - external_w - coupling_w)
+                            / room.c_j_per_k;
+                }
+                temps = next;
+            }
+            trajectory.push(temps.clone());
+        }
+        let stored_change_kwh: f64 = self
+            .rooms
+            .iter()
+            .zip(&temps)
+            .zip(initial_c)
+            .map(|((room, end), start)| room.c_j_per_k * (end - start) / 3.6e6)
+            .sum();
+        Ok(MultiRoomSimulation {
+            temps_c: trajectory,
+            dt_hours,
+            heating_kwh,
+            gains_kwh,
+            external_loss_kwh,
+            stored_change_kwh,
+        })
+    }
+
+    /// Steady-state room temperatures at constant outside temperature
+    /// and heating output — solves the linear balance exactly
+    /// (Gaussian elimination; room counts are small). Errors if the
+    /// system is singular, e.g. no room loses heat to outside.
+    pub fn steady_state_c(&self, t_out_c: f64, total_heating_w: f64) -> Result<Vec<f64>, String> {
+        self.validate()?;
+        if !t_out_c.is_finite() || !total_heating_w.is_finite() || total_heating_w < 0.0 {
+            return Err(
+                "steady state needs a finite outside temperature and heating >= 0".to_string(),
+            );
+        }
+        let n = self.rooms.len();
+        let share_total: f64 = self.rooms.iter().map(|r| r.heating_share).sum();
+        if share_total <= 0.0 && total_heating_w > 0.0 {
+            return Err("heating is on but no room has a radiator share to receive it".to_string());
+        }
+        // (UA_i + sum_j G_ij) T_i - sum_j G_ij T_j
+        //     = UA_i * T_out + share_i * Q + gains_i
+        let mut a: Vec<Vec<f64>> = vec![vec![0.0; n + 1]; n];
+        for (i, room) in self.rooms.iter().enumerate() {
+            a[i][i] = room.ua_w_per_k;
+            let q_room = if share_total > 0.0 {
+                total_heating_w * room.heating_share / share_total
+            } else {
+                0.0
+            };
+            a[i][n] = room.ua_w_per_k * t_out_c + q_room + room.internal_gain_w;
+        }
+        for c in &self.couplings {
+            a[c.a][c.a] += c.conductance_w_per_k;
+            a[c.b][c.b] += c.conductance_w_per_k;
+            a[c.a][c.b] -= c.conductance_w_per_k;
+            a[c.b][c.a] -= c.conductance_w_per_k;
+        }
+        for col in 0..n {
+            let pivot = (col..n)
+                .max_by(|&x, &y| a[x][col].abs().partial_cmp(&a[y][col].abs()).unwrap())
+                .unwrap();
+            if a[pivot][col].abs() < 1e-12 {
+                return Err(
+                    "no steady state: heat has no path out of the house (all room UA zero?)"
+                        .to_string(),
+                );
+            }
+            a.swap(col, pivot);
+            for row in 0..n {
+                if row != col && a[row][col] != 0.0 {
+                    let factor = a[row][col] / a[col][col];
+                    for k in col..=n {
+                        a[row][k] -= factor * a[col][k];
+                    }
+                }
+            }
+        }
+        Ok((0..n).map(|i| a[i][n] / a[i][i]).collect())
+    }
+
+    /// Per-room summaries of a simulation. `frost_threshold_c` matches
+    /// the slice-7a alert default (7 °C) unless the caller says else.
+    pub fn summarise(&self, sim: &MultiRoomSimulation, frost_threshold_c: f64) -> Vec<RoomSummary> {
+        self.rooms
+            .iter()
+            .enumerate()
+            .map(|(i, room)| {
+                let series: Vec<f64> = sim.temps_c.iter().map(|t| t[i]).collect();
+                let step_ends = &series[1.min(series.len())..];
+                RoomSummary {
+                    name: room.name.clone(),
+                    initial_c: series.first().copied().unwrap_or(f64::NAN),
+                    final_c: series.last().copied().unwrap_or(f64::NAN),
+                    min_c: series.iter().copied().fold(f64::INFINITY, f64::min),
+                    max_c: series.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    hours_below_setpoint: room.setpoint_c.map(|sp| {
+                        step_ends.iter().filter(|t| **t < sp).count() as f64 * sim.dt_hours
+                    }),
+                    hours_at_or_below_frost_c: step_ends
+                        .iter()
+                        .filter(|t| **t <= frost_threshold_c)
+                        .count() as f64
+                        * sim.dt_hours,
+                    frost_risk: series.iter().any(|t| *t <= frost_threshold_c),
+                }
+            })
+            .collect()
+    }
+}
+
+/// The sample multi-room scenario as JSON (slice 9a): the assumed room
+/// split of a whole-house model, for inspection/editing. Committed
+/// example: `scenarios/multi_room_example.json`. Descriptive only —
+/// nothing parses it back yet, and it says so in the file.
+pub fn sample_multi_room_scenario_json(whole: &ThermalModel) -> String {
+    let model = MultiRoomModel::sample_house(whole);
+    let mut out = String::from(
+        "{\n  \"name\": \"multi_room_example\",\n  \"description\": \"Slice 9a sample: front room (thermostat), kitchen, two bedrooms as an assumed split of the whole-house model. Room shares, radiator shares and couplings are assumed, not measured; per-room fitting needs per-room temperature series. Descriptive example only - nothing parses this file back yet.\",\n",
+    );
+    out.push_str(&format!(
+        "  \"whole_house\": {{ \"ua_w_per_k\": {:.1}, \"c_mj_per_k\": {:.2} }},\n  \"rooms\": [\n",
+        whole.ua_w_per_k,
+        whole.c_j_per_k / 1.0e6
+    ));
+    for (i, room) in model.rooms.iter().enumerate() {
+        out.push_str(&format!(
+            "    {{ \"name\": \"{}\", \"ua_w_per_k\": {:.1}, \"c_mj_per_k\": {:.2}, \"heating_share\": {:.2}, \"internal_gain_w\": {:.0}, \"setpoint_c\": {} }}{}\n",
+            room.name,
+            room.ua_w_per_k,
+            room.c_j_per_k / 1.0e6,
+            room.heating_share,
+            room.internal_gain_w,
+            room.setpoint_c
+                .map(|sp| format!("{sp:.1}"))
+                .unwrap_or_else(|| "null".to_string()),
+            if i + 1 < model.rooms.len() { "," } else { "" }
+        ));
+    }
+    out.push_str("  ],\n  \"couplings\": [\n");
+    for (i, c) in model.couplings.iter().enumerate() {
+        out.push_str(&format!(
+            "    {{ \"between\": [\"{}\", \"{}\"], \"conductance_w_per_k\": {:.0} }}{}\n",
+            model.rooms[c.a].name,
+            model.rooms[c.b].name,
+            c.conductance_w_per_k,
+            if i + 1 < model.couplings.len() {
+                ","
+            } else {
+                ""
+            }
+        ));
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
 // -------------------------------------------------------------- controller
 
 pub const MIN_SETPOINT_C: f64 = 12.0; // frost protection floor
@@ -6330,5 +6857,268 @@ mod tests {
         let evidence = observed_evidence(&imp, end);
         assert!(evidence.sufficient_for_failure_check(), "{evidence:?}");
         assert!(evidence.heating_expected_on);
+    }
+    // ------------------------------------------------ slice 9a multi-room
+
+    fn two_room(share_a: f64, coupling: f64) -> MultiRoomModel {
+        let room = |name: &str, share: f64| Room {
+            name: name.to_string(),
+            ua_w_per_k: 50.0,
+            c_j_per_k: 10.0e6,
+            heating_share: share,
+            internal_gain_w: 0.0,
+            setpoint_c: Some(20.0),
+        };
+        MultiRoomModel {
+            rooms: vec![room("Heated", share_a), room("Other", 1.0 - share_a)],
+            couplings: vec![RoomCoupling {
+                a: 0,
+                b: 1,
+                conductance_w_per_k: coupling,
+            }],
+        }
+    }
+
+    #[test]
+    fn multi_room_two_room_steady_state_and_unheated_lag() {
+        // Known truth: UA 50+50 W/K, coupling 50 W/K, all heat into
+        // room A, outside 0 °C, Q = 2000 W. Balance equations give
+        // T_B = T_A/2 and 75*T_A = 2000, so A = 26.67, B = 13.33 °C.
+        let m = two_room(1.0, 50.0);
+        let ss = m.steady_state_c(0.0, 2000.0).unwrap();
+        assert!((ss[0] - 26.6667).abs() < 0.001, "{ss:?}");
+        assert!((ss[1] - 13.3333).abs() < 0.001, "{ss:?}");
+        // 30 days hourly from 10/10 approaches the same steady state,
+        // and the unheated room lags the heated one throughout warm-up.
+        let sim = m
+            .simulate(&[10.0, 10.0], &vec![0.0; 720], &vec![2000.0; 720], 1.0)
+            .unwrap();
+        for t in &sim.temps_c[1..] {
+            assert!(t[1] < t[0], "unheated room must lag: {t:?}");
+        }
+        let end = sim.temps_c.last().unwrap();
+        assert!((end[0] - ss[0]).abs() < 0.05, "{end:?} vs {ss:?}");
+        assert!((end[1] - ss[1]).abs() < 0.05, "{end:?} vs {ss:?}");
+        // Equal radiator shares + equal rooms => equal temperatures,
+        // and coupling cancels: T = Q / UA_total = 2000/100 = 20 °C.
+        let even = two_room(0.5, 50.0).steady_state_c(0.0, 2000.0).unwrap();
+        assert!(
+            (even[0] - 20.0).abs() < 0.001 && (even[1] - 20.0).abs() < 0.001,
+            "{even:?}"
+        );
+    }
+
+    #[test]
+    fn multi_room_coupling_moves_heat_the_right_way_and_conserves_energy() {
+        // No heating, outside = cold room's temperature: without
+        // coupling the cold room stays put; with coupling it warms at
+        // the hot room's expense.
+        let coupled = two_room(0.5, 50.0)
+            .step(&[20.0, 10.0], 10.0, 0.0, 1.0)
+            .unwrap();
+        let uncoupled = two_room(0.5, 0.0)
+            .step(&[20.0, 10.0], 10.0, 0.0, 1.0)
+            .unwrap();
+        assert!(
+            coupled[1] > uncoupled[1] + 0.1,
+            "{coupled:?} vs {uncoupled:?}"
+        );
+        assert!(coupled[0] < uncoupled[0], "{coupled:?} vs {uncoupled:?}");
+        assert!((uncoupled[1] - 10.0).abs() < 1e-9);
+        // Energy conservation over a varying week on the sample house:
+        // stored change = heating + gains - external loss, exactly
+        // (coupling only redistributes).
+        let whole = ThermalModel {
+            ua_w_per_k: 250.0,
+            c_j_per_k: 38.0e6,
+        };
+        let m = MultiRoomModel::sample_house(&whole);
+        let outdoor: Vec<f64> = (0..168)
+            .map(|h| 4.0 + 3.0 * ((h as f64) / 24.0).sin())
+            .collect();
+        let heating: Vec<f64> = (0..168)
+            .map(|h| {
+                if (6..9).contains(&(h % 24)) || (16..23).contains(&(h % 24)) {
+                    6000.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let sim = m.simulate(&[16.0; 4], &outdoor, &heating, 1.0).unwrap();
+        let balance = sim.heating_kwh + sim.gains_kwh - sim.external_loss_kwh;
+        assert!(
+            (sim.stored_change_kwh - balance).abs() < 1e-6,
+            "stored {} vs balance {balance}",
+            sim.stored_change_kwh
+        );
+        assert!(sim.heating_kwh > 0.0 && sim.gains_kwh > 0.0);
+    }
+
+    #[test]
+    fn multi_room_single_room_matches_whole_house_and_split_preserves_totals() {
+        // One room, no coupling = the existing single-zone model,
+        // step for step. The default behaviour is unchanged.
+        let whole = ThermalModel {
+            ua_w_per_k: 250.0,
+            c_j_per_k: 30.0e6,
+        };
+        let one = MultiRoomModel {
+            rooms: vec![Room {
+                name: "House".to_string(),
+                ua_w_per_k: 250.0,
+                c_j_per_k: 30.0e6,
+                heating_share: 1.0,
+                internal_gain_w: 0.0,
+                setpoint_c: None,
+            }],
+            couplings: vec![],
+        };
+        let outdoor: Vec<f64> = (0..48).map(|h| 2.0 + (h % 24) as f64 * 0.2).collect();
+        let heating: Vec<f64> = (0..48)
+            .map(|h| if h % 24 < 12 { 5000.0 } else { 0.0 })
+            .collect();
+        let sim = one.simulate(&[18.0], &outdoor, &heating, 1.0).unwrap();
+        let mut t = 18.0;
+        for h in 0..48 {
+            t = whole.step(t, outdoor[h], heating[h], 1.0);
+            assert!((sim.temps_c[h + 1][0] - t).abs() < 1e-9, "step {h}");
+        }
+        // Splitting preserves whole-house UA and C exactly; radiator
+        // shares are normalised (2:1 here), house shares must sum to 1.
+        let m = MultiRoomModel::sample_house(&whole);
+        assert!((m.total_ua_w_per_k() - 250.0).abs() < 1e-9);
+        assert!((m.total_c_j_per_k() - 30.0e6).abs() < 1.0);
+        let bad = MultiRoomModel::split_whole_house(
+            &whole,
+            &[RoomShare {
+                name: "Half".to_string(),
+                house_share: 0.5,
+                heating_share: 1.0,
+                internal_gain_w: 0.0,
+                setpoint_c: None,
+            }],
+            vec![],
+        );
+        assert!(bad.unwrap_err().contains("sum to 1"));
+        // Uncertainty lens: higher UA bracket ends colder in cold weather.
+        let cold = vec![0.0; 168];
+        let heat = vec![4000.0; 168];
+        let lo = m
+            .with_ua_scale(0.7)
+            .simulate(&[16.0; 4], &cold, &heat, 1.0)
+            .unwrap();
+        let hi = m
+            .with_ua_scale(1.3)
+            .simulate(&[16.0; 4], &cold, &heat, 1.0)
+            .unwrap();
+        assert!(hi.temps_c.last().unwrap()[0] < lo.temps_c.last().unwrap()[0]);
+    }
+
+    #[test]
+    fn multi_room_frost_risk_room_identified() {
+        // Heated front room, unheated spare with weak coupling, cold
+        // snap: the spare is the frost-risk room, the front is not.
+        let m = MultiRoomModel {
+            rooms: vec![
+                Room {
+                    name: "Front room".to_string(),
+                    ua_w_per_k: 50.0,
+                    c_j_per_k: 10.0e6,
+                    heating_share: 1.0,
+                    internal_gain_w: 0.0,
+                    setpoint_c: Some(20.5),
+                },
+                Room {
+                    name: "Spare room".to_string(),
+                    ua_w_per_k: 80.0,
+                    c_j_per_k: 8.0e6,
+                    heating_share: 0.0,
+                    internal_gain_w: 0.0,
+                    setpoint_c: Some(18.0),
+                },
+            ],
+            couplings: vec![RoomCoupling {
+                a: 0,
+                b: 1,
+                conductance_w_per_k: 5.0,
+            }],
+        };
+        let sim = m
+            .simulate(&[15.0, 15.0], &vec![-2.0; 168], &vec![1500.0; 168], 1.0)
+            .unwrap();
+        let summaries = m.summarise(&sim, 7.0);
+        assert!(!summaries[0].frost_risk, "{summaries:?}");
+        assert!(summaries[1].frost_risk, "{summaries:?}");
+        assert!(summaries[1].min_c <= 7.0 && summaries[1].hours_at_or_below_frost_c > 0.0);
+        assert_eq!(summaries[1].hours_below_setpoint, Some(168.0));
+    }
+
+    #[test]
+    fn multi_room_validation_refuses_nonsense() {
+        let whole = ThermalModel {
+            ua_w_per_k: 250.0,
+            c_j_per_k: 30.0e6,
+        };
+        let m = MultiRoomModel::sample_house(&whole);
+        assert!(m.simulate(&[16.0; 3], &[5.0], &[0.0], 1.0).is_err()); // wrong room count
+        assert!(m.simulate(&[16.0; 4], &[5.0, 5.0], &[0.0], 1.0).is_err()); // series mismatch
+        assert!(m.simulate(&[16.0; 4], &[5.0], &[0.0], 0.0).is_err()); // dt
+        assert!(m.simulate(&[16.0; 4], &[5.0], &[-1.0], 1.0).is_err()); // negative heating
+        assert!(m.simulate(&[16.0; 4], &[f64::NAN], &[0.0], 1.0).is_err());
+        // Heating with nowhere to go.
+        let mut no_radiators = m.clone();
+        for room in &mut no_radiators.rooms {
+            room.heating_share = 0.0;
+        }
+        assert!(no_radiators
+            .simulate(&[16.0; 4], &[5.0], &[1000.0], 1.0)
+            .is_err());
+        assert!(no_radiators
+            .simulate(&[16.0; 4], &[5.0], &[0.0], 1.0)
+            .is_ok());
+        // Duplicate names, self-coupling, duplicate coupling, bad mass.
+        let mut dup = m.clone();
+        dup.rooms[1].name = dup.rooms[0].name.clone();
+        assert!(dup.validate().unwrap_err().contains("duplicate room name"));
+        let mut selfish = m.clone();
+        selfish.couplings.push(RoomCoupling {
+            a: 0,
+            b: 0,
+            conductance_w_per_k: 10.0,
+        });
+        assert!(selfish.validate().is_err());
+        let mut twice = m.clone();
+        twice.couplings.push(RoomCoupling {
+            a: 1,
+            b: 0,
+            conductance_w_per_k: 10.0,
+        });
+        assert!(twice.validate().unwrap_err().contains("duplicate coupling"));
+        let mut massless = m.clone();
+        massless.rooms[0].c_j_per_k = 0.0;
+        assert!(massless.validate().is_err());
+        // No path out of the house => no steady state, said plainly.
+        let sealed = two_room(0.5, 50.0);
+        let mut sealed = sealed;
+        for room in &mut sealed.rooms {
+            room.ua_w_per_k = 0.0;
+        }
+        assert!(sealed
+            .steady_state_c(0.0, 1000.0)
+            .unwrap_err()
+            .contains("no steady state"));
+        // Sample scenario JSON names the rooms and the assumption.
+        let json = sample_multi_room_scenario_json(&whole);
+        for name in ["Front room", "Kitchen", "Bedroom 1", "Bedroom 2"] {
+            assert!(json.contains(name), "{json}");
+        }
+        assert!(json.contains("assumed, not measured"));
+        let committed = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scenarios/multi_room_example.json"
+        ))
+        .expect("committed multi-room example exists");
+        assert!(committed.contains("Front room") && committed.contains("assumed"));
     }
 }

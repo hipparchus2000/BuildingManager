@@ -1,0 +1,19 @@
+{
+  "name": "multi_room_example",
+  "description": "Slice 9a sample: front room (thermostat), kitchen, two bedrooms as an assumed split of the whole-house model. Room shares, radiator shares and couplings are assumed, not measured; per-room fitting needs per-room temperature series. Descriptive example only - nothing parses this file back yet.",
+  "whole_house": { "ua_w_per_k": 304.3, "c_mj_per_k": 40.50 },
+  "rooms": [
+    { "name": "Front room", "ua_w_per_k": 103.5, "c_mj_per_k": 13.77, "heating_share": 0.38, "internal_gain_w": 60, "setpoint_c": 20.5 },
+    { "name": "Kitchen", "ua_w_per_k": 67.0, "c_mj_per_k": 8.91, "heating_share": 0.18, "internal_gain_w": 120, "setpoint_c": 20.0 },
+    { "name": "Bedroom 1", "ua_w_per_k": 67.0, "c_mj_per_k": 8.91, "heating_share": 0.22, "internal_gain_w": 20, "setpoint_c": 18.0 },
+    { "name": "Bedroom 2", "ua_w_per_k": 67.0, "c_mj_per_k": 8.91, "heating_share": 0.22, "internal_gain_w": 20, "setpoint_c": 18.0 }
+  ],
+  "couplings": [
+    { "between": ["Front room", "Kitchen"], "conductance_w_per_k": 80 },
+    { "between": ["Front room", "Bedroom 1"], "conductance_w_per_k": 40 },
+    { "between": ["Front room", "Bedroom 2"], "conductance_w_per_k": 40 },
+    { "between": ["Kitchen", "Bedroom 1"], "conductance_w_per_k": 20 },
+    { "between": ["Kitchen", "Bedroom 2"], "conductance_w_per_k": 20 },
+    { "between": ["Bedroom 1", "Bedroom 2"], "conductance_w_per_k": 30 }
+  ]
+}

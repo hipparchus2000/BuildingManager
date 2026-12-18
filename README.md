@@ -94,13 +94,28 @@ check, never a diagnosis. `--sample-observed [file]` writes a fresh
 synthetic export ending now to try it; `scenarios/observed_example.csv`
 is a committed example. Vendor integrations, opt-in control, signed
 installers and auto-update remain slice 8b — see PLAN.md.
+Slice 9a (18 Dec 2026): multi-room thermal model — front room
+(thermostat), kitchen and two bedrooms as coupled room nodes (own
+heat loss/thermal mass, radiator share, internal-wall coupling),
+ported in idea from the retired Python prototype. It is an assumed
+split of the whole-house model (fitted or prior), preserving total
+heat loss and thermal mass; room parameters are not measured and
+cannot be fitted from whole-house meter data alone, so outputs carry
+the whole-house uncertainty. The whole-house model remains the
+default for advice and alerts. Try
+`cargo run -p bm-desktop -- --rooms` (synthetic-weather week on the
+dumb timer, per-room min/max/end temperatures with an uncertainty
+range, frost-risk flagging) and
+`cargo run -p bm-desktop -- --sample-rooms [file]` for the scenario
+JSON (committed example `scenarios/multi_room_example.json`).
+Advisory only; nothing is switched.
 
 ## Contents
 - `PLAN.md` — product plan and roadmap
-- `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal model + UA/C fit, meter-CSV learning loop, safety controller, weather, advisory
-- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA, `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts [--observed <file>]`, `--check-observed`, `--sample-observed`, `--demo`
+- `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal + multi-room models, UA/C fit, meter-CSV learning loop, safety controller, weather, advisory, alerts, observed-series ingestion
+- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA, `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts [--observed <file>]`, `--check-observed`, `--sample-observed`, `--rooms`, `--sample-rooms`, `--demo`
 - `apps/mobile/` — iOS + Android plan (PWA now; Tauri config scaffold for slice 7b, unverified on device)
-- `scenarios/` — example presence/heating scenarios (JSON) and `observed_example.csv`, the slice-8a observed-export example
+- `scenarios/` — example presence/heating scenarios (JSON), `observed_example.csv` (slice-8a observed-export example) and `multi_room_example.json` (slice-9a assumed room split)
 
 The original Python research simulator was removed on 17 Dec 2026 now the Rust core exists (it remains in git history). Generated output and private meter data are not committed (gitignored).
 
