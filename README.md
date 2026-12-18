@@ -26,13 +26,24 @@ Python prototype) with a profile interval and honest status
 indoor-temperature series earn "fitted"). The fitted model is saved
 locally (parameters only, no meter readings) and feeds the 7-day advisory
 in the dashboard and `--forecast`, with uncertainty narrowing from ±30%
-only as the data earn it. No Bright account is used yet — CSV import
-only; `--sample-csv` writes synthetic known-truth data to try it.
+only as the data earn it. `--sample-csv` writes synthetic known-truth data to try it.
+Slice 4 (18 Dec 2026): Bright onboarding — connect your own Bright
+account in the wizard, on the dashboard, or with
+`cargo run -p bm-desktop -- --bright-setup`; half-hourly gas/electricity
+are fetched from the Glowmarkt API, merged with Open-Meteo archive
+outside temperatures for your postcode, and fitted through the same
+pipeline as CSV import (`--bright [days]` refetches). Privacy: your
+Bright login is stored only on your device
+(`buildingmanager-bright.txt`, owner-only permissions on Unix; delete it
+to disconnect), sent only to Bright over HTTPS, never logged or
+committed. CSV import remains the no-account fallback. Note Hildebrand
+may need to enable Glowmarkt API access on the account — the app says
+so plainly if sign-in works but no meters appear.
 
 ## Contents
 - `PLAN.md` — product plan and roadmap
 - `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal model + UA/C fit, meter-CSV learning loop, safety controller, weather, advisory
-- `crates/bm-desktop/` — desktop binary: CLI wizard, `--serve` web UI/PWA, `--forecast`, `--import-csv`/`--sample-csv`, `--demo`
+- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding), `--serve` web UI/PWA, `--forecast`, `--import-csv`/`--sample-csv`, `--bright-setup`/`--bright`, `--demo`
 - `apps/mobile/` — iOS + Android plan (PWA now, native shells later)
 - `scenarios/` — example presence/heating scenarios (JSON, for the Rust simulator)
 

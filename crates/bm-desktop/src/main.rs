@@ -12,6 +12,12 @@
 //!                              shape), fit UA/C, save the learned model
 //!   buildingmanager --sample-csv [file]
 //!                              write synthetic sample meter data to try it
+//!   buildingmanager --bright-setup
+//!                              connect a Bright account at onboarding
+//!                              (login stored only on this device)
+//!   buildingmanager --bright [days]
+//!                              fetch half-hourly Bright data, merge
+//!                              weather archive, fit UA/C
 //!   buildingmanager --demo     advisory demo on synthetic weather, no setup
 //!
 //! Settings live in `buildingmanager-settings.txt` next to the binary's
@@ -34,8 +40,17 @@ fn main() {
         Some("--import-csv") => import_csv_cli(args.get(2).map(|s| s.as_str())),
         Some("--sample-csv") => sample_csv_cli(args.get(2).map(|s| s.as_str())),
         Some("--forecast") => forecast_cli(args.get(2).map(|s| s.as_str())),
+        Some("--bright-setup") => {
+            let (profile, _) = load_profile(None);
+            bright_onboarding(&profile, true);
+        }
+        Some("--bright") => {
+            let (profile, _) = load_profile(None);
+            let days: i64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(21);
+            bright_fetch_cli(&profile, days.clamp(1, 366));
+        }
         Some("--help") | Some("-h") => {
-            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file>   import half-hourly meter CSV (Bright merged shape), fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --demo    advisory demo, synthetic weather");
+            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file>   import half-hourly meter CSV (Bright merged shape), fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --demo    advisory demo, synthetic weather");
         }
         _ => wizard_cli(),
     }
@@ -185,6 +200,7 @@ fn wizard_cli() {
         Ok(()) => println!("\nSaved to {path}. Run with --serve for the dashboard and phone app."),
         Err(e) => println!("\nCould not save settings ({e})."),
     }
+    bright_onboarding(&profile, true);
     println!("\nYour first week (advisory only):");
     match fetch_forecast(&profile.postcode) {
         Ok((forecast, _)) => print_outlook(&profile, &forecast),
@@ -534,7 +550,7 @@ fn page() -> String {
     // One responsive page: desktop browser and both phones (iOS + Android
     // install it to the home screen as a PWA). Wizard steps come from
     // bm-core so every shell asks the same questions in the same order.
-    let learning = learning_card_html();
+    let learning = format!("{}{}", bright_card_html(), learning_card_html());
     let steps: String = WizardStep::all()
         .iter()
         .map(|s| format!("<li><strong>{}</strong><br>{}</li>", s.title(), s.help()))
@@ -941,6 +957,8 @@ fn serve(port: u16) {
             ("application/json", MANIFEST.to_string())
         } else if path == "/sw.js" {
             ("text/javascript", SERVICE_WORKER.to_string())
+        } else if method == "POST" && path == "/bright" {
+            ("text/html; charset=utf-8", bright_page(&body))
         } else if method == "POST" && path == "/import" {
             ("text/html; charset=utf-8", import_page(&body))
         } else if let Some(q) = path.strip_prefix("/estimate?") {
@@ -953,5 +971,456 @@ fn serve(port: u16) {
             resp_body.len()
         );
         s.write_all(resp.as_bytes()).ok();
+    }
+}
+
+// ------------------------------------------------------- Bright onboarding
+//
+// Slice 4: connect the user's own Bright account at onboarding. The
+// login is stored only in a local file next to the settings (owner-only
+// permissions on Unix), sent only to the Glowmarkt API over HTTPS via
+// system curl with the secret in curl's stdin config — never in argv
+// (visible in process lists), never logged. CSV import remains the
+// no-account fallback everywhere Bright is offered.
+
+fn bright_path() -> String {
+    if let Ok(p) = std::env::var("BUILDINGMANAGER_BRIGHT") {
+        return p;
+    }
+    let settings = settings_path();
+    match settings.rfind('/') {
+        Some(i) => format!("{}/buildingmanager-bright.txt", &settings[..i]),
+        None => "buildingmanager-bright.txt".to_string(),
+    }
+}
+
+fn load_bright_credentials() -> Option<BrightCredentials> {
+    std::fs::read_to_string(bright_path())
+        .ok()
+        .and_then(|text| BrightCredentials::from_settings(&text))
+}
+
+/// Save the Bright login locally with owner-only permissions where the
+/// platform allows (0600 on Unix; on Windows the file inherits the
+/// folder's ACLs — the wizard says so rather than pretending).
+fn save_bright_credentials(creds: &BrightCredentials) -> Result<String, String> {
+    let path = bright_path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("could not save Bright login to {path} ({e})"))?;
+        // Tighten an existing file too (mode() only applies on create).
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        f.write_all(creds.to_settings().as_bytes())
+            .map_err(|e| format!("could not save Bright login to {path} ({e})"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, creds.to_settings())
+            .map_err(|e| format!("could not save Bright login to {path} ({e})"))?;
+    }
+    Ok(path)
+}
+
+/// HTTPS request via system curl. Headers/body (which may carry the
+/// password or token) go through curl's stdin config, never argv.
+/// Returns (status, body); Err is plain English (offline, no curl…).
+fn curl_request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Result<(u32, String), String> {
+    fn cfg_escape(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+    let mut config = format!(
+        "url = \"{}\"\nrequest = \"{}\"\nsilent\nshow-error\nmax-time = 30\nwrite-out = \"\\n%{{http_code}}\"\n",
+        cfg_escape(url),
+        method
+    );
+    for (k, v) in headers {
+        config.push_str(&format!(
+            "header = \"{}: {}\"\n",
+            cfg_escape(k),
+            cfg_escape(v)
+        ));
+    }
+    if let Some(b) = body {
+        config.push_str(&format!("data = \"{}\"\n", cfg_escape(b)));
+    }
+    let mut child = Command::new("curl")
+        .args(["-K", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            format!("could not run curl ({e}) — Bright fetch needs curl, CSV import still works")
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(config.as_bytes()).ok();
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("curl failed ({e})"))?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let (body, status) = match text.rfind('\n') {
+        Some(i) => (
+            text[..i].to_string(),
+            text[i + 1..].trim().parse::<u32>().unwrap_or(0),
+        ),
+        None => (text.clone(), 0),
+    };
+    if status == 0 {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "no response from Bright (offline?) — CSV import still works".to_string()
+        } else {
+            format!("could not reach Bright ({err}) — CSV import still works")
+        });
+    }
+    Ok((status, body))
+}
+
+fn bright_get(token: &str, url: &str) -> Result<String, String> {
+    let (status, body) = curl_request(
+        "GET",
+        url,
+        &[
+            ("Content-Type", "application/json"),
+            ("applicationId", BRIGHT_APPLICATION_ID),
+            ("token", token),
+        ],
+        None,
+    )?;
+    if status == 200 {
+        Ok(body)
+    } else {
+        Err(bright_http_error(status, &body))
+    }
+}
+
+/// Authenticate, discover meters, fetch `days` of half-hourly gas +
+/// electricity, merge Open-Meteo archive temperatures for the postcode,
+/// and fit — the same pipeline as CSV import from the merge onwards.
+fn bright_fetch_and_fit(
+    profile: &HouseProfile,
+    creds: &BrightCredentials,
+    days: i64,
+) -> Result<(MeterImport, FitReport, LearnedModel), String> {
+    let (status, body) = curl_request(
+        "POST",
+        &bright_auth_url(),
+        &[
+            ("Content-Type", "application/json"),
+            ("applicationId", BRIGHT_APPLICATION_ID),
+        ],
+        Some(&bright_auth_body(&creds.username, &creds.password)),
+    )?;
+    if status != 200 {
+        return Err(bright_http_error(status, &body));
+    }
+    let token = parse_bright_token(&body)?;
+    let entities = parse_bright_entity_ids(&bright_get(&token, &bright_virtual_entities_url())?);
+    let mut resources: Vec<BrightResource> = Vec::new();
+    for id in &entities {
+        let detail = bright_get(&token, &bright_virtual_entity_url(id))?;
+        resources.extend(parse_bright_resources(&detail));
+    }
+    let find = |classifier: &str| resources.iter().find(|r| r.classifier == classifier);
+    let gas_res = find("gas.consumption");
+    let elec_res = find("electricity.consumption");
+    if gas_res.is_none() && elec_res.is_none() {
+        return Err(
+            "Bright sign-in worked but no gas/electricity meters were found. Meter data \
+             may not have landed yet, or Hildebrand needs to enable Glowmarkt API access \
+             on the account (email their support). CSV import still works meanwhile."
+                .to_string(),
+        );
+    }
+    let now_min = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 60) as i64)
+        .unwrap_or(0);
+    let start_min = now_min - days.clamp(1, 366) * 1440;
+    let fetch = |res: Option<&BrightResource>| -> Result<Vec<(i64, Option<f64>)>, String> {
+        let mut out = Vec::new();
+        if let Some(res) = res {
+            for (from, to) in bright_reading_chunks(start_min, now_min) {
+                let json = bright_get(&token, &bright_readings_url(&res.id, &from, &to))?;
+                out.extend(parse_bright_readings(&json)?);
+            }
+        }
+        Ok(out)
+    };
+    let gas = fetch(gas_res)?;
+    let elec = fetch(elec_res)?;
+    if gas.iter().all(|(_, v)| v.is_none()) && elec.iter().all(|(_, v)| v.is_none()) {
+        return Err(format!(
+            "Bright returned no meter readings for the last {days} days yet — new accounts \
+             can take a while to populate. Try again in a few days; CSV import still works."
+        ));
+    }
+    // Outside temperatures for the same period, postcode coordinates only.
+    let (lat, lon) = lookup_lat_lon(&profile.postcode).ok_or_else(|| {
+        "postcode lookup failed (offline?) — outside temperatures are needed to fit the house"
+            .to_string()
+    })?;
+    let start_date = epoch_minutes_to_iso(start_min)[..10].to_string();
+    let end_date = epoch_minutes_to_iso(now_min)[..10].to_string();
+    let archive = curl_get(&open_meteo_archive_utc_url(
+        lat,
+        lon,
+        &start_date,
+        &end_date,
+    ))
+    .map_err(|e| format!("weather archive fetch failed: {e}"))?;
+    let temps = parse_open_meteo_archive_temps(&archive)
+        .ok_or_else(|| "weather archive returned data we could not read".to_string())?;
+    let import = merge_bright_readings(&gas, &elec, &temps);
+    let report = fit_meter_data(profile, &import)?;
+    let learned = LearnedModel::from_fit(&report, "Bright account (onboarding login)");
+    Ok((import, report, learned))
+}
+
+/// Read a password from the terminal, echo off on Unix (stty), plain on
+/// Windows with a warning. Never stored anywhere except the local file.
+fn ask_password(prompt: &str) -> String {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("stty").arg("-echo").status();
+        print!("{prompt}: ");
+        std::io::stdout().flush().ok();
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+        let _ = Command::new("stty").arg("echo").status();
+        println!();
+        line.trim().to_string()
+    }
+    #[cfg(not(unix))]
+    {
+        println!("(typing will be visible on this platform — mind who can see the screen)");
+        ask(prompt, "")
+    }
+}
+
+/// Onboarding Bright step (also `--bright-setup`): offer the connection,
+/// store the login locally only, optionally fetch + fit straight away.
+/// Skipping is always fine — CSV import is the fallback.
+fn bright_onboarding(profile: &HouseProfile, offer_fetch: bool) {
+    println!("\n— Smart meter (optional) —");
+    println!("{}", WizardStep::SmartMeter.help());
+    let choice = ask_choice(
+        "Connect Bright now?",
+        &[
+            ("Yes — enter my Bright login", 1),
+            ("Skip — I'll import a CSV later", 0),
+        ],
+        1,
+    );
+    if choice == 0 {
+        println!("Skipped. Import half-hourly CSV any time: buildingmanager --import-csv <file>");
+        return;
+    }
+    let username = ask("Bright username (email)", "");
+    if username.is_empty() {
+        println!("No username entered — skipped. CSV import still works.");
+        return;
+    }
+    let password = ask_password("Bright password");
+    if password.is_empty() {
+        println!("No password entered — skipped. CSV import still works.");
+        return;
+    }
+    let creds = BrightCredentials { username, password };
+    match save_bright_credentials(&creds) {
+        Ok(path) => {
+            println!(
+            "Bright login saved only on this device ({path}{}). Delete that file to disconnect.",
+            if cfg!(unix) { ", owner-only permissions" } else { "" }
+        )
+        }
+        Err(e) => {
+            println!("{e}. Not saved — CSV import still works.");
+            return;
+        }
+    }
+    if offer_fetch {
+        bright_fetch_cli(profile, 21);
+    }
+}
+
+fn bright_fetch_cli(profile: &HouseProfile, days: i64) {
+    let Some(creds) = load_bright_credentials() else {
+        println!("No Bright login saved yet. Run: buildingmanager --bright-setup");
+        println!("Or import a CSV instead: buildingmanager --import-csv <file>");
+        return;
+    };
+    println!(
+        "Fetching the last {days} days from Bright for {} (advisory only)…",
+        profile.postcode
+    );
+    match bright_fetch_and_fit(profile, &creds, days) {
+        Ok((import, report, learned)) => {
+            print_import_summary(&import);
+            for line in report.report_lines() {
+                println!("• {line}");
+            }
+            match save_learned(&learned) {
+                Ok(saved) => println!(
+                    "\nLearned model saved to {saved} (fitted parameters only, no meter readings)."
+                ),
+                Err(e) => println!("\n{e}"),
+            }
+            println!("\nYour next 7 days with the fitted house (advisory only):");
+            match fetch_forecast(&profile.postcode) {
+                Ok((forecast, _)) => print_outlook_with(profile, &forecast, Some(&learned)),
+                Err(e) => {
+                    println!("Live forecast unavailable: {e}. Synthetic weather meanwhile — not a real forecast.\n");
+                    print_outlook_with(profile, &synthetic_forecast(), Some(&learned));
+                }
+            }
+        }
+        Err(e) => println!("Bright fetch failed: {e}"),
+    }
+}
+
+/// Dashboard Bright card: connect/fetch form next to the CSV import.
+/// The login posts to this local server only and is stored on this
+/// device; the page warns that the dashboard itself is plain HTTP on
+/// the home LAN, so the CLI wizard is the safer place to type it.
+fn bright_card_html() -> String {
+    let connected = load_bright_credentials().is_some();
+    let state = if connected {
+        "<p><strong>Bright connected</strong> (login stored only on this device). Fetch the latest meter data and refit:</p>"
+    } else {
+        "<p>Connect your Bright account and half-hourly meter data arrive automatically — that is how the house learns itself. No Bright account? Use the CSV import below instead.</p>"
+    };
+    let login_fields = if connected {
+        String::new()
+    } else {
+        r#"<label>Bright username (email)</label><input name="username" type="email" autocomplete="username">
+<label>Bright password</label><input name="password" type="password" autocomplete="current-password">"#.to_string()
+    };
+    format!(
+        r##"<div class="card"><h2>Smart meter — Bright</h2>{state}
+<form method="post" action="/bright">{login_fields}
+<label>Days of history to fetch</label><input name="days" type="number" value="21" min="1" max="366">
+<p><button>{}</button></p></form>
+<small>Your login is stored only on this device and sent only to Bright (Glowmarkt) over HTTPS; delete <code>buildingmanager-bright.txt</code> to disconnect. This dashboard is plain HTTP on your home network — on shared Wi-Fi, prefer entering the login in the terminal wizard (<code>buildingmanager --bright-setup</code>). Fitting is advisory only.</small></div>"##,
+        if connected {
+            "Fetch from Bright and refit"
+        } else {
+            "Connect Bright and fit my house"
+        }
+    )
+}
+
+fn bright_page(body: &str) -> String {
+    let (profile, is_saved) = load_profile(None);
+    let days: i64 = form_field(body, "days")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(21)
+        .clamp(1, 366);
+    let creds = match (form_field(body, "username"), form_field(body, "password")) {
+        (Some(u), Some(p)) if !u.trim().is_empty() && !p.is_empty() => {
+            let creds = BrightCredentials {
+                username: u.trim().to_string(),
+                password: p,
+            };
+            if let Err(e) = save_bright_credentials(&creds) {
+                return bright_error_page(&e);
+            }
+            Some(creds)
+        }
+        _ => load_bright_credentials(),
+    };
+    let Some(creds) = creds else {
+        return bright_error_page(
+            "No Bright login entered or saved. Enter it above, or use the CSV import instead.",
+        );
+    };
+    match bright_fetch_and_fit(&profile, &creds, days) {
+        Ok((import, report, learned)) => {
+            let saved_note = match save_learned(&learned) {
+                Ok(path) => format!(
+                    "Learned model saved to {} (fitted parameters only, no meter readings).",
+                    esc(&path)
+                ),
+                Err(e) => esc(&e),
+            };
+            let lines: String = report
+                .report_lines()
+                .iter()
+                .map(|l| format!("<li>{}</li>", esc(l)))
+                .collect();
+            let (forecast, weather_note) = match fetch_forecast(&profile.postcode) {
+                Ok((forecast, (lat, lon))) => (
+                    forecast,
+                    format!("Weather location {lat:.3}, {lon:.3} — only coordinates were sent to the weather service."),
+                ),
+                Err(e) => (
+                    synthetic_forecast(),
+                    format!("Live forecast unavailable ({e}) — showing synthetic weather, not a real forecast."),
+                ),
+            };
+            let card = outlook_card_html(&profile, &forecast, &weather_note, Some(&learned));
+            format!(
+                "<!doctype html><html lang=en-GB><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Your house is learning — BuildingManager</title><style>{PAGE_STYLE}</style></head><body><main><h1>Your house is learning</h1><p>Fetched from Bright for {} ({}): {} half-hours, {} blank-fuel (not reported yet), {} duplicates merged.</p><ul>{lines}</ul><p>{saved_note}</p>{card}<p><a href='/'>Back to dashboard</a></p></main></body></html>",
+                profile.postcode,
+                if is_saved { "your saved house" } else { "example house — run the wizard to set up yours" },
+                import.rows.len(),
+                import.blank_fuel_rows,
+                import.duplicate_rows,
+            )
+        }
+        Err(e) => bright_error_page(&e),
+    }
+}
+
+fn bright_error_page(e: &str) -> String {
+    format!(
+        "<!doctype html><html lang=en-GB><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Bright — BuildingManager</title><style>{PAGE_STYLE}</style></head><body><main><h1>Bright fetch failed</h1><p>{}</p><p>Nothing was changed; the previous house model still applies, and CSV import on the dashboard still works.</p><p><a href='/'>Back to dashboard</a></p></main></body></html>",
+        esc(e)
+    )
+}
+
+#[cfg(test)]
+mod bright_tests {
+    use super::*;
+
+    #[test]
+    fn credential_file_roundtrip_and_permissions() {
+        let dir = std::env::temp_dir().join(format!("bm-bright-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("buildingmanager-bright.txt");
+        std::env::set_var("BUILDINGMANAGER_BRIGHT", &path);
+        let creds = BrightCredentials {
+            username: "user@example.com".to_string(),
+            password: "test-only-password".to_string(),
+        };
+        save_bright_credentials(&creds).unwrap();
+        assert_eq!(load_bright_credentials(), Some(creds));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
+            // Saving over a world-readable file tightens it back.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            save_bright_credentials(&load_bright_credentials().unwrap()).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
+        }
+        std::env::remove_var("BUILDINGMANAGER_BRIGHT");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

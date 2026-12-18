@@ -30,12 +30,17 @@ crates/bm-core/      pure Rust, zero dependencies
   advisory           7-day predictions vs dumb-timer baseline,
                      uncertainty labelling (prior-only until fitted)
   learning           half-hourly meter CSV import (Bright merged shape),
+  bright             Glowmarkt API client core: auth/discovery/readings
+                     parsers, archive-temperature merge, local-only
+                     credential storage format (network in the shell)
                      UA/C grid fit + setpoint descent, profile interval,
                      preliminary/fitted status, learned-model persistence
 crates/bm-desktop/   Windows/Mac/Linux binary
   CLI wizard         terminal onboarding, saves settings, first-week outlook
   --forecast         live postcode → forecast + advisory table
   --import-csv       meter CSV → UA/C fit → learned model feeds advisory
+  --bright-setup     onboarding Bright login (stored only on device)
+  --bright [days]    Glowmarkt fetch + archive merge → fit → advisory
   --sample-csv       synthetic known-truth meter data (no account needed)
   local web UI       serves the wizard + dashboard on the home LAN;
                      the phone browser is the first phone client
@@ -75,11 +80,14 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
    radiators or underfloor.
 5. **People & pets** — usual occupancy pattern, dog/cat home alone,
    comfort temperature, night setback, holiday frost setting.
-6. **Tariff** — p/kWh + standing charge, or "use UK average for now";
-   smart meter? (later: Bright/Glowmarkt or Octopus-style API import).
-7. **Sensors (optional)** — room temperature sensors if they have them;
+6. **Tariff** — p/kWh + standing charge, or "use UK average for now".
+7. **Smart meter (optional)** — connect Bright at onboarding: the user's
+   own login, stored only on the device (owner-only file), sent only to
+   Glowmarkt over HTTPS; half-hourly data then arrive automatically.
+   Skip it and CSV import is the no-account fallback.
+8. **Sensors (optional)** — room temperature sensors if they have them;
    none is fine, learning just takes longer and says so.
-8. **Review** — "here's your house as we understand it", estimated heat
+9. **Review** — "here's your house as we understand it", estimated heat
    loss, expected learning period, advisory-only promise. Start learning.
 
 ## Learning, then control (the honest part)
@@ -102,8 +110,8 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
 - Housing-stock priors by age band (pre-1930 solid wall → post-2010).
 - Gas combi/system boiler, oil (off-gas), heat pump COP curves, storage
   heaters / Economy 7-style tariffs as first-class heating types.
-- Smart-meter half-hourly import (Bright/Glowmarkt first — proven in the
-  retired Python prototype, to be ported in slice 3; supplier APIs after).
+- Smart-meter half-hourly import (Bright/Glowmarkt first, slice 4;
+  supplier APIs after; CSV import always available).
 
 ## Roadmap
 
@@ -132,13 +140,27 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
       feeding the 7-day advisory in dashboard + `--forecast`.
       `--sample-csv` synthetic known-truth fixture (UA 210 W/K recovered
       as 220, interval 200–245, RMSE 0.14 kWh/30 min); 17 core tests.
-      No Bright credentials used — CSV only. Still to come in learning:
-      Bright/Glowmarkt API fetch + Open-Meteo archive merge (so raw
-      exports without `t_out_c` work), room-temp logging (what earns
-      "fitted" / "knows your house").
-- [ ] Slice 4: native phone shells (Tauri Mobile iOS + Android) over the
+      No Bright credentials used — CSV only.
+- [x] **Slice 4 (18 Dec 2026):** Bright onboarding (Jeff's decision:
+      onboarding route, CSV stays the no-account fallback). Wizard gains
+      a Smart meter step; dashboard Bright card; `--bright-setup` /
+      `--bright [days]`. Login stored only on the user's device
+      (`buildingmanager-bright.txt`, 0600 on Unix, delete to disconnect),
+      sent only to Glowmarkt over HTTPS via curl stdin config (never
+      argv, never logged). Auth → virtual-entity/resource discovery
+      (gas.consumption / electricity.consumption) → half-hourly readings
+      in ≤31-day chunks → Open-Meteo archive merge by postcode
+      coordinates → same fit/advisory pipeline as CSV. Blank readings =
+      not reported yet; archive lag excluded and counted, never guessed;
+      auth/rate-limit/no-meters errors in plain English (incl. the
+      Hildebrand API-enablement caveat). Verified against API-shaped
+      fixtures + synthetic known-truth fit (23 core + 1 desktop tests);
+      live verification needs the user's own login — one command:
+      `cargo run -p bm-desktop -- --bright-setup`. Still to come in
+      learning: room-temp logging (what earns "fitted").
+- [ ] Slice 5: native phone shells (Tauri Mobile iOS + Android) over the
       same core; push notifications ("house cold, dog home").
-- [ ] Slice 5: thermostat integrations (read-only first), opt-in control,
+- [ ] Slice 6: thermostat integrations (read-only first), opt-in control,
       signed desktop installers (Windows/macOS/Linux), auto-update.
 - [ ] Later: multi-room model (Python prototype retired 17 Dec 2026, in git history), LLM supervisor
       suggestions (bounded, logged), other countries.
