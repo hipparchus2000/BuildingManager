@@ -31,6 +31,11 @@ crates/bm-core/      pure Rust, zero dependencies
                      forecast + daily summaries, synthetic fallback
   advisory           7-day predictions vs dumb-timer baseline,
                      uncertainty labelling (prior-only until fitted)
+  alerts             notification decision engine (slice 7a): house-cold /
+                     dog-home / frost / heating-failure-suspected,
+                     hysteresis + repeat-interval anti-nag, quiet hours
+                     (urgent breaks through), plain-English wording with
+                     uncertainty; delivery (push) is slice 7b
   learning           half-hourly meter CSV import (Bright merged shape),
   roomtemp           room-temperature log import + half-hour merge
                      (coverage-gated "fitted" status, no interpolation),
@@ -46,6 +51,8 @@ crates/bm-desktop/   Windows/Mac/Linux binary
   --bright-setup     onboarding Bright login (stored only on device)
   --bright [days]    Glowmarkt fetch + archive merge → fit → advisory
   --tariff           tariff in use + dated price-cap defaults
+  --alerts           house-cold/dog-home/frost check; records sent
+                     alerts (anti-nag state next to settings)
   --sample-csv       synthetic known-truth meter data (no account needed)
   --sample-room-csv  matching synthetic room-temperature log
   local web UI       serves the wizard + dashboard on the home LAN;
@@ -200,10 +207,41 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
       £74.08 total incl. £2.08 standing; two-rate storage example
       effective 23.6p/kWh advisory vs 25.7p timer. 29 core + 1 desktop
       tests. Advisory only; cost changes advice, never switches heating.
-- [ ] Slice 7: native phone shells (Tauri Mobile iOS + Android) over the
-      same core; push notifications ("house cold, dog home").
-- [ ] Slice 8: thermostat integrations (read-only first), opt-in control,
-      signed desktop installers (Windows/macOS/Linux), auto-update.
+- [x] **Slice 7a (18 Dec 2026):** notification decision engine — the part
+      of slice 7 that needs nobody. Pure in `bm-core`, tested: house-cold
+      and dog-home alerts decided on predicted indoor temperature at
+      wake/home time on the current timer (default below 17 °C; the
+      daily low is the night/away floor the house is meant to sit at, so
+      alerting on it would never fire or nag daily), frost risk on the
+      predicted daily low (at/below 7 °C), heating-failure signature
+      only when observed evidence exists (heating expected on + near-zero
+      recent fuel + indoor falling; wording is a prompt to check, never
+      a diagnosis — no claim is made from a forecast alone). Anti-nag:
+      dog-home supersedes generic cold, 1 °C hysteresis before an
+      episode can re-alert, at most one reminder per 6 h per condition,
+      quiet hours 22:30–07:00 hold non-urgent alerts without marking
+      them sent (frost/failure break through); Europe/London clock incl.
+      BST change nights. Every message carries the model uncertainty
+      and the advised heat-start. Surfaced as `--alerts` (check-and-
+      record; anti-nag state in `buildingmanager-alert-state.txt`), an
+      alerts preview under `--forecast`, and a dashboard alerts card
+      (preview only — viewing never consumes an alert). Settings
+      round-trip; pre-slice-7 settings load with defaults, corrupt
+      values clamp. Tauri config scaffold added at
+      `apps/mobile/src-tauri/tauri.conf.json` (placeholder identifier,
+      inert — no Tauri project yet, unverified on device). 35 core + 1
+      desktop tests. Advisory only; an alert suggests starting heat, it
+      never switches anything.
+- [ ] Slice 7b: native phone shells (Tauri Mobile iOS + Android) over the
+      same core; push delivery of the slice-7a decisions ("house cold,
+      dog home"). **Blocked on Jeff/store:** no Mac for iOS builds, no
+      Apple/Google developer accounts, real identifier + signing +
+      store submission are Jeff's decisions/purchases. Nothing to do
+      here until he restarts it.
+- [ ] Slice 8: thermostat integrations (read-only first — this also
+      supplies the observed indoor/fuel series the slice-7a
+      heating-failure signature needs), opt-in control, signed desktop
+      installers (Windows/macOS/Linux), auto-update.
 - [ ] Later: multi-room model (Python prototype retired 17 Dec 2026, in git history), LLM supervisor
       suggestions (bounded, logged), other countries.
 

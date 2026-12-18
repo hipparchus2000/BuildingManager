@@ -58,12 +58,29 @@ Defaults are the dated Ofgem price-cap GB average for
 26.32p/kWh + 54.83p/day, Direct Debit) — edit from your bill in the
 wizard/web form; `cargo run -p bm-desktop -- --tariff` shows what is
 in use. Older settings files still load.
+Slice 7a (18 Dec 2026): notification decision engine — when to alert,
+without nagging. Pure and tested in `bm-core`: house-cold and
+dog-home ("house cold, dog home") alerts from predicted indoor
+temperature at wake/home time on the current timer (default below
+17 °C), frost risk from the predicted daily low (at/below 7 °C), and
+a heating-failure signature that only fires on observed evidence
+(heating expected on, near-zero recent fuel, indoor falling — a
+prompt to check, never a diagnosis). Hysteresis + one reminder per
+6 hours per condition + quiet hours 22:30–07:00 (frost/failure break
+through); every message shows the model uncertainty and the advised
+heat-start. Run the check with
+`cargo run -p bm-desktop -- --alerts` (records sent alerts so it does
+not nag; thresholds/quiet hours in the settings file), see a preview
+under `--forecast` and on the dashboard. Phone push delivery is
+slice 7b, blocked on native shells/store accounts — see PLAN.md.
+Advisory only; an alert suggests starting heat, it never switches
+anything.
 
 ## Contents
 - `PLAN.md` — product plan and roadmap
 - `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal model + UA/C fit, meter-CSV learning loop, safety controller, weather, advisory
-- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff), `--serve` web UI/PWA, `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--demo`
-- `apps/mobile/` — iOS + Android plan (PWA now, native shells later)
+- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA, `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts`, `--demo`
+- `apps/mobile/` — iOS + Android plan (PWA now; Tauri config scaffold for slice 7b, unverified on device)
 - `scenarios/` — example presence/heating scenarios (JSON, for the Rust simulator)
 
 The original Python research simulator was removed on 17 Dec 2026 now the Rust core exists (it remains in git history). Generated output and private meter data are not committed (gitignored).

@@ -25,6 +25,11 @@
 //!   buildingmanager --tariff   show the tariff in use (flat/time-of-use,
 //!                              standing charge) and the dated UK price-cap
 //!                              defaults it starts from
+//!   buildingmanager --alerts [postcode]
+//!                              house-cold / dog-home / frost alert check
+//!                              (slice 7a decision engine): prints alerts
+//!                              due now and records them so it does not
+//!                              nag; quiet hours hold non-urgent alerts
 //!   buildingmanager --demo     advisory demo on synthetic weather, no setup
 //!
 //! Settings live in `buildingmanager-settings.txt` next to the binary's
@@ -45,6 +50,7 @@ fn main() {
         }
         Some("--demo") => demo(),
         Some("--tariff") => tariff_cli(),
+        Some("--alerts") => alerts_cli(args.get(2).map(|s| s.as_str())),
         Some("--import-csv") => import_csv_cli(
             args.get(2).map(|s| s.as_str()),
             args.get(3).map(|s| s.as_str()),
@@ -62,7 +68,7 @@ fn main() {
             bright_fetch_cli(&profile, days.clamp(1, 366));
         }
         Some("--help") | Some("-h") => {
-            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --tariff   tariff in use + dated UK price-cap defaults\n  buildingmanager --demo    advisory demo, synthetic weather");
+            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --tariff   tariff in use + dated UK price-cap defaults\n  buildingmanager --alerts [postcode]   house-cold/dog-home/frost alert check (records sent alerts, anti-nag)\n  buildingmanager --demo    advisory demo, synthetic weather");
         }
         _ => wizard_cli(),
     }
@@ -174,6 +180,14 @@ fn wizard_cli() {
         .unwrap_or(20.5);
     let night_setback_c: f64 = ask("Night temperature °C", "16").parse().unwrap_or(16.0);
     let pet_home_alone = ask("Pet home alone in the day? y/n", "n").starts_with(['y', 'Y']);
+    // Alerts (slice 7a): decision engine now, phone push in slice 7b.
+    // Thresholds/quiet hours default sensibly and live in the settings
+    // file; the wizard only asks on/off so setup stays under 5 minutes.
+    let alerts_enabled = ask(
+        "House-cold alerts (incl. dog-home and frost risk, quiet 22:30-07:00)? y/n",
+        "y",
+    )
+    .starts_with(['y', 'Y']);
     // Tariff (slice 6): flat or cheap-overnight time-of-use, standing
     // charge included. Defaults are the dated UK price-cap average for
     // the fuel — a starting point to edit from a bill, labelled as such.
@@ -241,6 +255,10 @@ fn wizard_cli() {
         away_c: 13.0,
         pet_home_alone,
         tariff,
+        alerts: AlertSettings {
+            enabled: alerts_enabled,
+            ..AlertSettings::default()
+        },
     };
     println!("\n— Check and start learning —");
     for line in profile.review_lines() {
@@ -337,6 +355,7 @@ fn example_profile() -> HouseProfile {
         away_c: 13.0,
         pet_home_alone: true,
         tariff: Tariff::uk_default_for(Heating::GasBoiler),
+        alerts: AlertSettings::default(),
     }
 }
 
@@ -363,6 +382,180 @@ fn tariff_cli() {
         settings_path()
     );
     println!("Advisory £ totals include the standing charge; time-of-use unit cost is priced at the band in force when the heat runs. Advisory only — nothing is switched.");
+}
+
+// ------------------------------------------------------------- alerts (7a)
+//
+// Slice 7a: the decision engine is pure in bm-core; this shell supplies
+// epoch time, persists anti-nag state next to the settings, and renders
+// decisions. `--alerts` is the check-and-record entry point a scheduler
+// (and, in slice 7b, push delivery) calls: SendNow alerts are printed
+// and recorded so the next check does not nag. The dashboard and
+// `--forecast` only preview — looking at them never consumes an alert.
+
+fn alert_state_path() -> String {
+    if let Ok(p) = std::env::var("BUILDINGMANAGER_ALERT_STATE") {
+        return p;
+    }
+    let settings = settings_path();
+    match settings.rfind('/') {
+        Some(i) => format!("{}/buildingmanager-alert-state.txt", &settings[..i]),
+        None => "buildingmanager-alert-state.txt".to_string(),
+    }
+}
+
+fn load_alert_state() -> AlertState {
+    std::fs::read_to_string(alert_state_path())
+        .map(|text| AlertState::from_settings(&text))
+        .unwrap_or_default()
+}
+
+fn now_epoch_hours() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() / 3600.0)
+        .unwrap_or(0.0)
+}
+
+/// Evaluate alerts for a profile+forecast against saved anti-nag state.
+/// Returns decisions and the next state; the caller decides whether to
+/// persist (only `--alerts` does, after printing SendNow alerts).
+fn evaluate_profile_alerts(
+    profile: &HouseProfile,
+    forecast: &Forecast,
+    learned: Option<&LearnedModel>,
+) -> (Vec<Alert>, AlertState) {
+    let (model, learning) = match learned {
+        Some(l) => (l.model, l.learning_state()),
+        None => (
+            ThermalModel::from_profile(profile),
+            LearningState::prior_only(),
+        ),
+    };
+    let outlook = advisory_outlook_with_learning(profile, &model, forecast, &learning);
+    let inputs = alert_inputs_from_outlook(profile, &outlook, now_epoch_hours());
+    evaluate_alerts(&profile.alerts, &inputs, &load_alert_state())
+}
+
+fn delivery_label(delivery: AlertDelivery) -> &'static str {
+    match delivery {
+        AlertDelivery::SendNow => "ALERT NOW",
+        AlertDelivery::HeldQuietHours => "held for quiet hours",
+        AlertDelivery::AlreadyAlerted => "already alerted (anti-nag)",
+    }
+}
+
+/// Print the alerts block (preview) under a forecast outlook.
+fn print_alerts_preview(
+    profile: &HouseProfile,
+    forecast: &Forecast,
+    learned: Option<&LearnedModel>,
+) {
+    println!("\nAlerts: {}.", profile.alerts.describe());
+    if !profile.alerts.enabled {
+        return;
+    }
+    let (alerts, _next_state) = evaluate_profile_alerts(profile, forecast, learned);
+    if alerts.is_empty() {
+        println!("No house-cold, dog-home or frost alerts predicted in the next two days.");
+    }
+    for a in &alerts {
+        println!("[{}] {} — {}", delivery_label(a.delivery), a.title, a.body);
+    }
+    println!("Preview only — run --alerts to record sent alerts; phone push arrives with the native shells (slice 7b).");
+}
+
+/// `--alerts [postcode]`: the alert check. Fetches the live forecast
+/// (synthetic fallback labelled, as everywhere), evaluates, prints, and
+/// records SendNow alerts in the anti-nag state file. Held/already-
+/// alerted decisions are shown but not recorded as sent.
+fn alerts_cli(postcode_arg: Option<&str>) {
+    let (profile, is_saved) = load_profile(postcode_arg);
+    println!(
+        "BuildingManager alerts for {} ({}, advisory only)",
+        profile.postcode,
+        if is_saved {
+            "your saved house"
+        } else {
+            "example house — run the wizard to set up yours"
+        }
+    );
+    println!("Settings: {}.", profile.alerts.describe());
+    let forecast = match fetch_forecast(&profile.postcode) {
+        Ok((forecast, (lat, lon))) => {
+            println!("Weather location {lat:.3}, {lon:.3} (coordinates only sent to Open-Meteo).");
+            forecast
+        }
+        Err(e) => {
+            println!("Live forecast unavailable: {e}.");
+            println!("Checking against synthetic weather instead — this is not a real forecast.\n");
+            synthetic_forecast()
+        }
+    };
+    println!("Forecast source: {}", forecast.source);
+    if !profile.alerts.enabled {
+        println!("Alerts are off in settings — nothing checked, nothing recorded.");
+        return;
+    }
+    let learned = load_learned();
+    let (alerts, next_state) = evaluate_profile_alerts(&profile, &forecast, learned.as_ref());
+    if alerts.is_empty() {
+        println!("No house-cold, dog-home or frost alerts predicted in the next two days. Nothing recorded.");
+        return;
+    }
+    let mut sent = 0;
+    for a in &alerts {
+        println!("[{}] {} — {}", delivery_label(a.delivery), a.title, a.body);
+        if a.delivery == AlertDelivery::SendNow {
+            sent += 1;
+        }
+    }
+    if sent > 0 {
+        let path = alert_state_path();
+        match std::fs::write(&path, next_state.to_settings()) {
+            Ok(()) => println!(
+                "Recorded {sent} sent alert(s) in {path} so the next check does not nag (one reminder per {:.0} h per condition). Phone push arrives with the native shells (slice 7b); until then this check is the alert.",
+                profile.alerts.repeat_after_hours
+            ),
+            Err(e) => println!(
+                "Could not record alert state in {path} ({e}) — the next check may repeat these alerts."
+            ),
+        }
+    } else {
+        println!("No new alerts sent (held or already alerted) — state unchanged.");
+    }
+}
+
+/// Dashboard alerts card: same decisions as `--alerts`, preview only.
+fn alerts_card_html(
+    profile: &HouseProfile,
+    forecast: &Forecast,
+    learned: Option<&LearnedModel>,
+) -> String {
+    if !profile.alerts.enabled {
+        return "<div class=card><h2>Alerts</h2><p>House-cold alerts are off. Turn them on in setup/settings to get dog-home and frost-risk warnings (quiet 22:30–07:00).</p></div>".to_string();
+    }
+    let (alerts, _next_state) = evaluate_profile_alerts(profile, forecast, learned);
+    let items: String = if alerts.is_empty() {
+        "<li>No house-cold, dog-home or frost alerts predicted in the next two days.</li>"
+            .to_string()
+    } else {
+        alerts
+            .iter()
+            .map(|a| {
+                format!(
+                    "<li><strong>[{}] {}</strong> — {}</li>",
+                    delivery_label(a.delivery),
+                    esc(&a.title),
+                    esc(&a.body)
+                )
+            })
+            .collect()
+    };
+    format!(
+        "<div class=card><h2>Alerts — house cold / dog home / frost</h2><p>{}.</p><ul>{items}</ul><p><small>Preview only: viewing this page never sends or consumes an alert. <code>buildingmanager --alerts</code> is the check that records sent alerts (anti-nag); phone push arrives with the native shells (slice 7b). Advisory only — an alert suggests starting heat, it never switches anything.</small></p></div>",
+        esc(&profile.alerts.describe())
+    )
 }
 
 fn print_outlook(profile: &HouseProfile, forecast: &Forecast) {
@@ -436,6 +629,7 @@ fn print_outlook_with(profile: &HouseProfile, forecast: &Forecast, learned: Opti
     for assumption in &outlook.assumptions {
         println!("• {assumption}");
     }
+    print_alerts_preview(profile, forecast, learned);
 }
 
 fn forecast_cli(postcode_arg: Option<&str>) {
@@ -698,6 +892,8 @@ li{{margin:.6rem 0}}small{{color:#b9cdd6}}</style></head><body><main>
 <label>Bedrooms</label><input name="bedrooms" type="number" value="3" min="1" max="10">
 <label>Heating</label><select name="heating"><option value="gas">Gas boiler</option><option value="oil">Oil boiler</option><option value="heatpump">Heat pump</option><option value="storage">Storage heaters</option><option value="electric">Direct electric</option></select>
 <label>Comfort temperature °C</label><input name="comfort" type="number" step="0.5" value="20.5">
+<label>Pet home alone in the day?</label><select name="pet"><option value="no">No</option><option value="yes">Yes — dog/cat home alone</option></select>
+<label>House-cold alerts (dog-home + frost risk, quiet 22:30–07:00)</label><select name="alerts"><option value="on">On</option><option value="off">Off</option></select>
 <label>Tariff</label><select name="tariff_kind"><option value="flat">Flat rate</option><option value="tou">Two-rate: cheap overnight 00:00–07:00 (Economy 7 style)</option></select>
 <label>Unit rate p/kWh (day rate if two-rate; blank = UK price-cap average for your fuel)</label><input name="unit_rate" type="number" step="0.01" min="0">
 <label>Cheap overnight rate p/kWh (two-rate only)</label><input name="night_rate" type="number" step="0.01" min="0">
@@ -803,8 +999,12 @@ fn estimate_page(query: &str) -> String {
         comfort_c,
         night_setback_c: 16.0,
         away_c: 13.0,
-        pet_home_alone: false,
+        pet_home_alone: param(query, "pet").as_deref() == Some("yes"),
         tariff,
+        alerts: AlertSettings {
+            enabled: param(query, "alerts").as_deref() != Some("off"),
+            ..AlertSettings::default()
+        },
     };
     // Live weather end to end: postcode → coordinates → Open-Meteo
     // forecast → advisory outlook. On any failure, synthetic weather is
@@ -912,7 +1112,7 @@ fn outlook_card_html(
         outlook.saving_gbp,
         esc(&outlook.tariff_description),
         esc(&outlook.uncertainty_label),
-    )
+    ) + &alerts_card_html(profile, forecast, learned)
 }
 
 /// Dashboard learning card: current fitted state (or honest absence of
