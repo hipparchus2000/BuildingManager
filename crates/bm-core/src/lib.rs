@@ -140,6 +140,277 @@ impl Heating {
     }
 }
 
+// ------------------------------------------------------------------ tariff
+//
+// Slice 6: a real tariff model. Until now cost was one flat p/kWh and the
+// standing charge was silently left out of the 7-day advisory total, which
+// understated £/week and made Economy 7 / time-of-use houses (storage
+// heaters, heat pumps on a cheap overnight rate) impossible to price.
+// A tariff is a standing charge plus rate bands covering the whole local
+// day. Bands are local clock times (Europe/London); the advisory prices
+// each 15-minute step at the band in force then. Negative unit rates are
+// allowed (wholesale-linked tariffs can pay you to use electricity);
+// a negative standing charge is not a thing and is rejected.
+
+/// Ofgem price-cap period the built-in defaults come from. Dated on
+/// purpose: cap rates change quarterly and vary by region/payment method,
+/// so these are a labelled starting point the user edits from a bill,
+/// never presented as their actual tariff.
+pub const PRICE_CAP_DEFAULT_PERIOD: &str = "1 Oct–31 Dec 2026";
+/// GB-average Direct Debit cap, gas: unit rate p/kWh, standing p/day.
+pub const PRICE_CAP_GAS: (f64, f64) = (7.97, 29.68);
+/// GB-average Direct Debit cap, electricity: unit rate p/kWh, standing p/day.
+pub const PRICE_CAP_ELECTRICITY: (f64, f64) = (26.32, 54.83);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TariffBand {
+    /// Local clock hours, `start_hour <= hour < end_hour`, within 0..24.
+    pub start_hour: f64,
+    pub end_hour: f64,
+    pub p_per_kwh: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tariff {
+    /// Where these numbers came from, shown wherever a cost is shown.
+    pub label: String,
+    pub standing_charge_p_per_day: f64,
+    /// Sorted, contiguous, covering 0..24 exactly (see `validate`).
+    pub bands: Vec<TariffBand>,
+}
+
+impl Tariff {
+    pub fn flat(p_per_kwh: f64, standing_charge_p_per_day: f64, label: &str) -> Tariff {
+        Tariff {
+            label: label.to_string(),
+            standing_charge_p_per_day,
+            bands: vec![TariffBand {
+                start_hour: 0.0,
+                end_hour: 24.0,
+                p_per_kwh,
+            }],
+        }
+    }
+
+    /// Two-rate tariff with a cheap window that may wrap past midnight
+    /// (e.g. Economy 7 style 00:00–07:00, or 23:00–06:00). The window is
+    /// the user's to set — actual off-peak hours vary by meter/region.
+    pub fn two_rate(
+        day_p_per_kwh: f64,
+        cheap_p_per_kwh: f64,
+        cheap_start_hour: f64,
+        cheap_end_hour: f64,
+        standing_charge_p_per_day: f64,
+        label: &str,
+    ) -> Result<Tariff, String> {
+        if !(0.0..24.0).contains(&cheap_start_hour)
+            || !(0.0..=24.0).contains(&cheap_end_hour)
+            || (cheap_start_hour - cheap_end_hour).abs() < 1e-9
+        {
+            return Err(
+                "cheap-rate window must start and end at different times in the day".into(),
+            );
+        }
+        let band = |start_hour: f64, end_hour: f64, p_per_kwh: f64| TariffBand {
+            start_hour,
+            end_hour,
+            p_per_kwh,
+        };
+        let bands = if cheap_start_hour < cheap_end_hour {
+            let mut v = Vec::new();
+            if cheap_start_hour > 0.0 {
+                v.push(band(0.0, cheap_start_hour, day_p_per_kwh));
+            }
+            v.push(band(cheap_start_hour, cheap_end_hour, cheap_p_per_kwh));
+            if cheap_end_hour < 24.0 {
+                v.push(band(cheap_end_hour, 24.0, day_p_per_kwh));
+            }
+            v
+        } else {
+            // Wraps midnight: cheap late evening and early morning.
+            vec![
+                band(0.0, cheap_end_hour, cheap_p_per_kwh),
+                band(cheap_end_hour, cheap_start_hour, day_p_per_kwh),
+                band(cheap_start_hour, 24.0, cheap_p_per_kwh),
+            ]
+        };
+        let t = Tariff {
+            label: label.to_string(),
+            standing_charge_p_per_day,
+            bands,
+        };
+        t.validate()?;
+        Ok(t)
+    }
+
+    /// Built-in starting point by heating fuel: the dated Ofgem cap
+    /// average for gas/electricity. Oil has no price cap, so it stays a
+    /// plainly-labelled estimate with no standing charge.
+    pub fn uk_default_for(heating: Heating) -> Tariff {
+        match heating {
+            Heating::GasBoiler => Tariff::flat(
+                PRICE_CAP_GAS.0,
+                PRICE_CAP_GAS.1,
+                &format!(
+                    "UK price-cap average for gas ({PRICE_CAP_DEFAULT_PERIOD}, Direct Debit) — edit from your bill"
+                ),
+            ),
+            Heating::OilBoiler => Tariff::flat(
+                7.0,
+                0.0,
+                "oil estimate (no price cap) — edit from your last delivery",
+            ),
+            Heating::HeatPump | Heating::StorageHeaters | Heating::DirectElectric => {
+                Tariff::flat(
+                    PRICE_CAP_ELECTRICITY.0,
+                    PRICE_CAP_ELECTRICITY.1,
+                    &format!(
+                        "UK price-cap average for electricity ({PRICE_CAP_DEFAULT_PERIOD}, Direct Debit) — edit from your bill"
+                    ),
+                )
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.standing_charge_p_per_day.is_finite()
+            || self.standing_charge_p_per_day < 0.0
+            || self.standing_charge_p_per_day > 500.0
+        {
+            return Err("standing charge must be between 0 and 500p/day".into());
+        }
+        if self.bands.is_empty() {
+            return Err("tariff has no rate bands".into());
+        }
+        let mut expect_start = 0.0;
+        for b in &self.bands {
+            if !b.start_hour.is_finite()
+                || !b.end_hour.is_finite()
+                || !b.p_per_kwh.is_finite()
+                || b.end_hour <= b.start_hour
+                || b.p_per_kwh < -100.0
+                || b.p_per_kwh > 200.0
+            {
+                return Err("tariff band has an implausible time or rate".into());
+            }
+            if (b.start_hour - expect_start).abs() > 1e-9 {
+                return Err(
+                    "tariff bands must cover the whole day with no gaps or overlaps".into(),
+                );
+            }
+            expect_start = b.end_hour;
+        }
+        if (expect_start - 24.0).abs() > 1e-9 {
+            return Err("tariff bands must cover the whole day with no gaps or overlaps".into());
+        }
+        Ok(())
+    }
+
+    /// Unit rate (p/kWh) at a local hour of day. Hours wrap, so 24.0 and
+    /// -1.0 mean midnight and 23:00 — simulation steps can run past the
+    /// forecast end without a special case.
+    pub fn rate_at(&self, hour_of_day: f64) -> f64 {
+        let hod = hour_of_day.rem_euclid(24.0);
+        self.bands
+            .iter()
+            .find(|b| hod >= b.start_hour && hod < b.end_hour)
+            .map(|b| b.p_per_kwh)
+            .unwrap_or_else(|| self.bands.last().map(|b| b.p_per_kwh).unwrap_or(0.0))
+    }
+
+    pub fn is_time_of_use(&self) -> bool {
+        self.bands
+            .iter()
+            .any(|b| (b.p_per_kwh - self.bands[0].p_per_kwh).abs() > 1e-9)
+    }
+
+    /// Time-weighted mean unit rate — only for rough annual estimates
+    /// where the timing of use is unknown. The 7-day advisory prices
+    /// each step at its actual band instead.
+    pub fn average_rate_p_per_kwh(&self) -> f64 {
+        if self.bands.len() == 1 {
+            return self.bands[0].p_per_kwh;
+        }
+        self.bands
+            .iter()
+            .map(|b| (b.end_hour - b.start_hour) * b.p_per_kwh)
+            .sum::<f64>()
+            / 24.0
+    }
+
+    /// Unit cost in £ for `kwh` used at `hour_of_day` (standing charge
+    /// is separate — it is owed whether the heating runs or not).
+    pub fn unit_cost_gbp(&self, kwh: f64, hour_of_day: f64) -> f64 {
+        kwh.max(0.0) * self.rate_at(hour_of_day) / 100.0
+    }
+
+    pub fn standing_charge_gbp(&self, days: f64) -> f64 {
+        days.max(0.0) * self.standing_charge_p_per_day / 100.0
+    }
+
+    fn fmt_hour(h: f64) -> String {
+        let mins = (h * 60.0).round() as i64;
+        format!("{:02}:{:02}", (mins / 60) % 24, mins % 60)
+    }
+
+    /// Plain-English one-liner shown next to every cost figure.
+    pub fn describe(&self) -> String {
+        let rates = if self.is_time_of_use() {
+            self.bands
+                .iter()
+                .map(|b| {
+                    format!(
+                        "{}–{} {:.2}p/kWh",
+                        Self::fmt_hour(b.start_hour),
+                        Self::fmt_hour(b.end_hour),
+                        b.p_per_kwh
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            format!("{:.2}p/kWh flat", self.bands[0].p_per_kwh)
+        };
+        format!(
+            "{rates} + {:.2}p/day standing charge ({})",
+            self.standing_charge_p_per_day, self.label
+        )
+    }
+
+    /// Settings encoding: `0-7:12.00,7-24:30.00` (start-end:rate).
+    pub fn bands_to_settings(&self) -> String {
+        self.bands
+            .iter()
+            .map(|b| format!("{}-{}:{:.4}", b.start_hour, b.end_hour, b.p_per_kwh))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    pub fn from_settings_bands(
+        text: &str,
+        standing_charge_p_per_day: f64,
+        label: &str,
+    ) -> Option<Tariff> {
+        let mut bands = Vec::new();
+        for part in text.split(',') {
+            let (span, rate) = part.trim().split_once(':')?;
+            let (start, end) = span.split_once('-')?;
+            bands.push(TariffBand {
+                start_hour: start.trim().parse().ok()?,
+                end_hour: end.trim().parse().ok()?,
+                p_per_kwh: rate.trim().parse().ok()?,
+            });
+        }
+        let t = Tariff {
+            label: label.to_string(),
+            standing_charge_p_per_day,
+            bands,
+        };
+        t.validate().ok()?;
+        Some(t)
+    }
+}
+
 /// Everything the wizard asks, in one struct every shell shares.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HouseProfile {
@@ -157,9 +428,8 @@ pub struct HouseProfile {
     pub night_setback_c: f64,
     pub away_c: f64,
     pub pet_home_alone: bool,
-    /// pence per kWh of fuel/electricity; UK-average placeholder default.
-    pub tariff_p_per_kwh: f64,
-    pub standing_charge_p_per_day: f64,
+    /// Flat or time-of-use tariff incl. standing charge (slice 6).
+    pub tariff: Tariff,
 }
 
 impl HouseProfile {
@@ -237,8 +507,11 @@ impl HouseProfile {
     }
 
     pub fn estimated_annual_cost_gbp(&self) -> f64 {
-        self.estimated_annual_fuel_kwh() * self.tariff_p_per_kwh / 100.0
-            + self.standing_charge_p_per_day * 365.0 / 100.0
+        // Annual timing of use is unknown, so a time-of-use tariff is
+        // priced at its time-weighted average rate here; the 7-day
+        // advisory prices each step at its real band.
+        self.estimated_annual_fuel_kwh() * self.tariff.average_rate_p_per_kwh() / 100.0
+            + self.tariff.standing_charge_gbp(365.0)
     }
 
     /// Plain-English review lines for the wizard's final screen.
@@ -254,10 +527,11 @@ impl HouseProfile {
                 self.prior_tau_hours()
             ),
             format!(
-                "Heating estimate: ~{:.0} kWh of {} a year, about £{:.0} at your tariff. Estimate only — learning replaces it.",
+                "Heating estimate: ~{:.0} kWh of {} a year, about £{:.0} at your tariff ({}). Estimate only — learning replaces it.",
                 self.estimated_annual_fuel_kwh(),
                 self.heating.fuel_name(),
-                self.estimated_annual_cost_gbp()
+                self.estimated_annual_cost_gbp(),
+                self.tariff.describe()
             ),
             "First 1–2 weeks are advisory only: predictions and suggestions, no control of your heating.".to_string(),
         ]
@@ -281,6 +555,8 @@ impl HouseProfile {
              postcode={}\nhouse_type={}\nage={}\nbedrooms={}\nfloor_area_m2={:.0}\n\
              walls={}\nloft_insulated={}\ndouble_glazed={}\nheating={}\ncomfort_c={:.1}\n\
              night_setback_c={:.1}\naway_c={:.1}\npet_home_alone={}\n\
+             tariff_label={}\ntariff_bands={}\n\
+             tariff_standing_charge_p_per_day={:.2}\n\
              tariff_p_per_kwh={:.2}\nstanding_charge_p_per_day={:.2}\n\
              prior_ua_w_per_k={:.0}\nprior_tau_hours={:.1}\n",
             self.postcode,
@@ -296,8 +572,13 @@ impl HouseProfile {
             self.night_setback_c,
             self.away_c,
             self.pet_home_alone,
-            self.tariff_p_per_kwh,
-            self.standing_charge_p_per_day,
+            self.tariff.label.replace(['\n', '='], " "),
+            self.tariff.bands_to_settings(),
+            self.tariff.standing_charge_p_per_day,
+            // Legacy flat-rate keys kept so older builds still load the
+            // file (at the time-weighted average rate).
+            self.tariff.average_rate_p_per_kwh(),
+            self.tariff.standing_charge_p_per_day,
             self.prior_ua_w_per_k(),
             self.prior_tau_hours(),
         )
@@ -363,6 +644,36 @@ impl HouseProfile {
                 .map(|v| v == "true" || v == "yes" || v == "y")
                 .unwrap_or(default)
         };
+        let heating = match get("heating").as_deref() {
+            Some("oil") => Heating::OilBoiler,
+            Some("heatpump") => Heating::HeatPump,
+            Some("storage") => Heating::StorageHeaters,
+            Some("electric") => Heating::DirectElectric,
+            _ => Heating::GasBoiler,
+        };
+        // Slice-6 tariff bands if present and valid; otherwise the
+        // legacy flat keys; otherwise the dated price-cap default for
+        // the fuel. A corrupt bands line falls back, never blocks load.
+        let cap = Tariff::uk_default_for(heating);
+        let standing = num(
+            "tariff_standing_charge_p_per_day",
+            num("standing_charge_p_per_day", cap.standing_charge_p_per_day),
+        );
+        let tariff = get("tariff_bands")
+            .and_then(|bands| {
+                Tariff::from_settings_bands(
+                    &bands,
+                    standing,
+                    get("tariff_label").as_deref().unwrap_or("your tariff"),
+                )
+            })
+            .unwrap_or_else(|| {
+                Tariff::flat(
+                    num("tariff_p_per_kwh", cap.average_rate_p_per_kwh()),
+                    standing,
+                    get("tariff_label").as_deref().unwrap_or(&cap.label),
+                )
+            });
         Some(HouseProfile {
             postcode,
             house_type: match get("house_type").as_deref() {
@@ -390,19 +701,12 @@ impl HouseProfile {
             },
             loft_insulated: flag("loft_insulated", true),
             double_glazed: flag("double_glazed", true),
-            heating: match get("heating").as_deref() {
-                Some("oil") => Heating::OilBoiler,
-                Some("heatpump") => Heating::HeatPump,
-                Some("storage") => Heating::StorageHeaters,
-                Some("electric") => Heating::DirectElectric,
-                _ => Heating::GasBoiler,
-            },
+            heating,
             comfort_c: num("comfort_c", 20.5),
             night_setback_c: num("night_setback_c", 16.0),
             away_c: num("away_c", 13.0),
             pet_home_alone: flag("pet_home_alone", false),
-            tariff_p_per_kwh: num("tariff_p_per_kwh", 6.5),
-            standing_charge_p_per_day: num("standing_charge_p_per_day", 30.0),
+            tariff,
         })
     }
 }
@@ -466,7 +770,7 @@ impl WizardStep {
                 "Comfort temperature, night and away settings, and whether a pet is home alone (shallower setback)."
             }
             WizardStep::Tariff => {
-                "From a recent bill, or use the UK average for now and edit later in Settings."
+                "From a recent bill — flat rate or cheap overnight hours (Economy 7 style) — or use the UK price-cap average for now and edit later in Settings. The standing charge is included in every £ figure."
             }
             WizardStep::SmartMeter => {
                 "Connect your Bright account and half-hourly meter data arrive automatically — that is how the house learns itself. Your login stays on this device and is sent only to Bright over HTTPS. No Bright account? Skip this and import a CSV later instead."
@@ -947,6 +1251,10 @@ pub struct DayAdvice {
     /// Estimated fuel use for the day (kWh of gas/oil/electricity).
     pub advisory_fuel_kwh: f64,
     pub dumb_fuel_kwh: f64,
+    /// Unit cost for the day in £, priced step-by-step at the tariff
+    /// band in force (standing charge excluded — same for both).
+    pub advisory_unit_cost_gbp: f64,
+    pub dumb_unit_cost_gbp: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -954,8 +1262,23 @@ pub struct AdvisoryOutlook {
     pub days: Vec<DayAdvice>,
     pub advisory_fuel_kwh: f64,
     pub dumb_fuel_kwh: f64,
+    /// Total £ for the period including standing charge (slice 6 —
+    /// before that the standing charge was left out and £/week read low).
     pub advisory_cost_gbp: f64,
     pub dumb_cost_gbp: f64,
+    /// Unit-cost part only, priced at the band in force each step.
+    pub advisory_unit_cost_gbp: f64,
+    pub dumb_unit_cost_gbp: f64,
+    /// Standing charge for the period — identical for both, so it does
+    /// not change the saving, but it is part of the bill.
+    pub standing_charge_gbp: f64,
+    /// £ saved by advisory vs dumb timer (positive = advisory cheaper).
+    pub saving_gbp: f64,
+    /// Effective unit rate actually paid (unit £ / kWh, in pence) —
+    /// where a time-of-use tariff shows up. 0 when no fuel is used.
+    pub advisory_effective_p_per_kwh: f64,
+    pub dumb_effective_p_per_kwh: f64,
+    pub tariff_description: String,
     /// Positive = advisory uses less fuel than the dumb timer. Can be
     /// negative in cold weather, when the timer simply under-heats and
     /// the house never reaches comfort — reported honestly either way.
@@ -976,6 +1299,7 @@ const PREHEAT_LOOKAHEAD_HOURS: f64 = 8.0;
 struct SimResult {
     // per forecast date, in order
     fuel_kwh: Vec<f64>,
+    unit_cost_gbp: Vec<f64>,
     indoor_at_wake: Vec<f64>,
     indoor_at_home: Vec<f64>,
     starts: Vec<(Option<String>, Option<String>)>, // (morning, evening)
@@ -1021,10 +1345,22 @@ pub fn advisory_outlook_with_learning(
             dumb_indoor_at_home_c: dumb.indoor_at_home.get(i).copied().unwrap_or(f64::NAN),
             advisory_fuel_kwh: advisory.fuel_kwh.get(i).copied().unwrap_or(0.0),
             dumb_fuel_kwh: dumb.fuel_kwh.get(i).copied().unwrap_or(0.0),
+            advisory_unit_cost_gbp: advisory.unit_cost_gbp.get(i).copied().unwrap_or(0.0),
+            dumb_unit_cost_gbp: dumb.unit_cost_gbp.get(i).copied().unwrap_or(0.0),
         })
         .collect();
     let advisory_fuel: f64 = days.iter().map(|d| d.advisory_fuel_kwh).sum();
     let dumb_fuel: f64 = days.iter().map(|d| d.dumb_fuel_kwh).sum();
+    let advisory_unit: f64 = days.iter().map(|d| d.advisory_unit_cost_gbp).sum();
+    let dumb_unit: f64 = days.iter().map(|d| d.dumb_unit_cost_gbp).sum();
+    let standing = profile.tariff.standing_charge_gbp(days.len() as f64);
+    let effective = |unit_gbp: f64, kwh: f64| {
+        if kwh > 0.0 {
+            unit_gbp * 100.0 / kwh
+        } else {
+            0.0
+        }
+    };
     let saving_pct = if dumb_fuel > 0.0 {
         (dumb_fuel - advisory_fuel) / dumb_fuel * 100.0
     } else {
@@ -1042,12 +1378,26 @@ pub fn advisory_outlook_with_learning(
             "Advisory uses more fuel than the dumb timer in this forecast because the timer under-heats: compare the predicted indoor temperatures at wake/home time, not just the fuel.".to_string(),
         );
     }
+    if profile.tariff.is_time_of_use() && advisory_fuel > 0.0 && dumb_fuel > 0.0 {
+        notes.push(format!(
+            "Time-of-use tariff: advisory heating pays an effective {:.1}p/kWh vs the timer's {:.1}p/kWh, because of when the heat runs (estimate).",
+            effective(advisory_unit, advisory_fuel),
+            effective(dumb_unit, dumb_fuel)
+        ));
+    }
     AdvisoryOutlook {
         days,
         advisory_fuel_kwh: advisory_fuel,
         dumb_fuel_kwh: dumb_fuel,
-        advisory_cost_gbp: advisory_fuel * profile.tariff_p_per_kwh / 100.0,
-        dumb_cost_gbp: dumb_fuel * profile.tariff_p_per_kwh / 100.0,
+        advisory_cost_gbp: advisory_unit + standing,
+        dumb_cost_gbp: dumb_unit + standing,
+        advisory_unit_cost_gbp: advisory_unit,
+        dumb_unit_cost_gbp: dumb_unit,
+        standing_charge_gbp: standing,
+        saving_gbp: dumb_unit - advisory_unit,
+        advisory_effective_p_per_kwh: effective(advisory_unit, advisory_fuel),
+        dumb_effective_p_per_kwh: effective(dumb_unit, dumb_fuel),
+        tariff_description: profile.tariff.describe(),
         saving_pct,
         uncertainty_pct: learning.uncertainty_pct,
         uncertainty_label: learning.label,
@@ -1063,6 +1413,10 @@ pub fn advisory_outlook_with_learning(
             format!(
                 "Heating output assumed ~{:.0} kW; house starts the forecast at the night temperature. All figures are estimates.",
                 profile.heating.typical_output_watts() / 1000.0
+            ),
+            format!(
+                "Tariff: {}. Unit cost is priced in 15-minute steps at the band in force (local clock); £ totals include the standing charge for the period.",
+                profile.tariff.describe()
             ),
             "Advisory only — suggested start times, nothing is switched automatically.".to_string(),
         ],
@@ -1163,6 +1517,7 @@ fn simulate(
     let n_days = forecast.daily_summaries().len().max(1);
     let mut result = SimResult {
         fuel_kwh: vec![0.0; n_days],
+        unit_cost_gbp: vec![0.0; n_days],
         indoor_at_wake: vec![f64::NAN; n_days],
         indoor_at_home: vec![f64::NAN; n_days],
         starts: vec![(None, None); n_days],
@@ -1228,7 +1583,9 @@ fn simulate(
         }
         was_preheating = preheating;
         let q = heat_watts(profile, model, t_in, t_out, target);
-        result.fuel_kwh[day] += q * STEP_HOURS / 1000.0 / profile.heating.efficiency();
+        let step_fuel_kwh = q * STEP_HOURS / 1000.0 / profile.heating.efficiency();
+        result.fuel_kwh[day] += step_fuel_kwh;
+        result.unit_cost_gbp[day] += profile.tariff.unit_cost_gbp(step_fuel_kwh, hod);
         t_in = model.step(t_in, t_out, q, STEP_HOURS);
     }
     result
@@ -3019,8 +3376,7 @@ mod tests {
             night_setback_c: 16.0,
             away_c: 13.0,
             pet_home_alone: true,
-            tariff_p_per_kwh: 6.5,
-            standing_charge_p_per_day: 30.0,
+            tariff: Tariff::flat(6.5, 30.0, "test tariff"),
         }
     }
 
@@ -3296,6 +3652,146 @@ mod tests {
         assert!(s.contains("prior_ua_w_per_k="));
         assert!(p.review_lines().iter().any(|l| l.contains("advisory only")));
         assert!(p.estimated_annual_fuel_kwh() > 5_000.0);
+    }
+
+    #[test]
+    fn tariff_flat_price_cap_defaults_are_dated_and_labelled() {
+        let gas = Tariff::uk_default_for(Heating::GasBoiler);
+        assert_eq!(gas.rate_at(3.0), PRICE_CAP_GAS.0);
+        assert_eq!(gas.rate_at(18.0), PRICE_CAP_GAS.0);
+        assert!(!gas.is_time_of_use());
+        assert!(gas.describe().contains(PRICE_CAP_DEFAULT_PERIOD));
+        assert!(gas.describe().contains("edit from your bill"));
+        let elec = Tariff::uk_default_for(Heating::HeatPump);
+        assert_eq!(elec.rate_at(12.0), PRICE_CAP_ELECTRICITY.0);
+        assert_eq!(elec.standing_charge_p_per_day, PRICE_CAP_ELECTRICITY.1);
+        // Oil: no cap, no standing charge, said plainly.
+        let oil = Tariff::uk_default_for(Heating::OilBoiler);
+        assert_eq!(oil.standing_charge_p_per_day, 0.0);
+        assert!(oil.label.contains("no price cap"));
+        // Standing charge is owed even at zero use.
+        assert!((gas.standing_charge_gbp(7.0) - 7.0 * 29.68 / 100.0).abs() < 1e-9);
+        assert_eq!(gas.unit_cost_gbp(0.0, 12.0), 0.0);
+    }
+
+    #[test]
+    fn tariff_time_of_use_bands_wrap_boundaries_and_validation() {
+        // Economy-7 style 00:00-07:00 cheap.
+        let e7 = Tariff::two_rate(30.0, 12.0, 0.0, 7.0, 54.83, "test E7").unwrap();
+        assert!(e7.is_time_of_use());
+        assert_eq!(e7.rate_at(0.0), 12.0);
+        assert_eq!(e7.rate_at(6.99), 12.0);
+        assert_eq!(e7.rate_at(7.0), 30.0); // boundary belongs to day band
+        assert_eq!(e7.rate_at(23.5), 30.0);
+        assert_eq!(e7.rate_at(24.0), 12.0); // wraps to midnight
+        assert_eq!(e7.rate_at(-1.0), 30.0); // wraps to 23:00
+        assert!((e7.average_rate_p_per_kwh() - (7.0 * 12.0 + 17.0 * 30.0) / 24.0).abs() < 1e-9);
+        // Cheap window wrapping midnight 23:00-06:00.
+        let wrap = Tariff::two_rate(30.0, 10.0, 23.0, 6.0, 50.0, "test wrap").unwrap();
+        assert_eq!(wrap.rate_at(23.5), 10.0);
+        assert_eq!(wrap.rate_at(3.0), 10.0);
+        assert_eq!(wrap.rate_at(12.0), 30.0);
+        assert!(wrap.describe().contains("23:00"));
+        // Negative unit rates (wholesale-linked) are real; nonsense is not.
+        assert!(Tariff::flat(-5.0, 50.0, "agile-ish").validate().is_ok());
+        assert!(Tariff::flat(25.0, -1.0, "bad").validate().is_err());
+        assert!(Tariff::flat(f64::NAN, 50.0, "bad").validate().is_err());
+        assert!(Tariff::two_rate(30.0, 12.0, 7.0, 7.0, 50.0, "bad").is_err());
+        // Gaps/overlaps in hand-edited bands are refused, not guessed.
+        assert!(Tariff::from_settings_bands("0-7:12,8-24:30", 50.0, "gap").is_none());
+        assert!(Tariff::from_settings_bands("0-8:12,7-24:30", 50.0, "overlap").is_none());
+        assert!(Tariff::from_settings_bands("nonsense", 50.0, "bad").is_none());
+    }
+
+    #[test]
+    fn tariff_settings_roundtrip_tou_and_legacy_flat() {
+        let mut p = stone_house();
+        p.heating = Heating::StorageHeaters;
+        p.tariff = Tariff::two_rate(30.0, 12.0, 0.0, 7.0, 54.83, "my E7").unwrap();
+        let text = p.to_settings();
+        assert!(
+            text.contains("tariff_bands=0-7:12.0000,7-24:30.0000"),
+            "{text}"
+        );
+        // Legacy keys still written for older builds.
+        assert!(text.contains("tariff_p_per_kwh="));
+        let back = HouseProfile::from_settings(&text).expect("roundtrip");
+        assert_eq!(back.tariff, p.tariff);
+        // Pre-slice-6 settings: flat legacy keys load as a flat tariff.
+        let old = "postcode=SY23 1AA\nheating=gas\ntariff_p_per_kwh=6.50\nstanding_charge_p_per_day=30.00\n";
+        let loaded = HouseProfile::from_settings(old).expect("legacy loads");
+        assert_eq!(loaded.tariff.rate_at(12.0), 6.5);
+        assert_eq!(loaded.tariff.standing_charge_p_per_day, 30.0);
+        assert!(!loaded.tariff.is_time_of_use());
+        // No tariff keys at all: dated price-cap default for the fuel.
+        let bare = HouseProfile::from_settings("postcode=SY23 1AA\nheating=heatpump\n").unwrap();
+        assert_eq!(bare.tariff.rate_at(12.0), PRICE_CAP_ELECTRICITY.0);
+        // Corrupt bands fall back to legacy/default instead of failing.
+        let corrupt =
+            "postcode=SY23 1AA\nheating=gas\ntariff_bands=0-7:12\ntariff_p_per_kwh=6.50\n";
+        let loaded = HouseProfile::from_settings(corrupt).expect("fallback loads");
+        assert_eq!(loaded.tariff.rate_at(12.0), 6.5);
+    }
+
+    #[test]
+    fn advisory_cost_includes_standing_and_prices_time_of_use() {
+        // Flat tariff: total = fuel x rate + 7 days standing, exactly.
+        let p = stone_house(); // flat 6.5p + 30p/day
+        let model = ThermalModel::from_profile(&p);
+        let outlook = advisory_outlook(&p, &model, &constant_forecast(5.0, 7));
+        assert!((outlook.standing_charge_gbp - 2.10).abs() < 1e-9);
+        assert!((outlook.advisory_unit_cost_gbp - outlook.advisory_fuel_kwh * 0.065).abs() < 1e-9);
+        assert!(
+            (outlook.advisory_cost_gbp
+                - outlook.advisory_unit_cost_gbp
+                - outlook.standing_charge_gbp)
+                .abs()
+                < 1e-9
+        );
+        assert!((outlook.advisory_effective_p_per_kwh - 6.5).abs() < 1e-9);
+        assert!(
+            (outlook.saving_gbp - (outlook.dumb_unit_cost_gbp - outlook.advisory_unit_cost_gbp))
+                .abs()
+                < 1e-9
+        );
+        assert!(outlook
+            .assumptions
+            .iter()
+            .any(|a| a.contains("standing charge")));
+        // Time-of-use: effective rate sits between cheap and day rates,
+        // and is not the flat day rate a single-rate model would claim.
+        let mut e7_house = stone_house();
+        e7_house.heating = Heating::StorageHeaters;
+        e7_house.tariff = Tariff::two_rate(30.0, 12.0, 0.0, 7.0, 54.83, "test E7").unwrap();
+        let outlook = advisory_outlook(
+            &e7_house,
+            &ThermalModel::from_profile(&e7_house),
+            &constant_forecast(5.0, 7),
+        );
+        assert!(outlook.advisory_fuel_kwh > 0.0);
+        assert!(
+            outlook.advisory_effective_p_per_kwh > 12.0
+                && outlook.advisory_effective_p_per_kwh < 30.0,
+            "effective {}p",
+            outlook.advisory_effective_p_per_kwh
+        );
+        assert!(outlook
+            .notes
+            .iter()
+            .any(|n| n.contains("Time-of-use tariff")));
+        assert!(outlook.tariff_description.contains("00:00"));
+        // No heating needed (targets at the 12 °C floor, warm outside):
+        // cost is standing charge only, effective rate 0 rather than a
+        // divide-by-zero.
+        let mut frost_only = p.clone();
+        frost_only.comfort_c = 12.0;
+        frost_only.night_setback_c = 12.0;
+        frost_only.away_c = 12.0;
+        frost_only.pet_home_alone = false;
+        let warm = advisory_outlook(&frost_only, &model, &constant_forecast(25.0, 7));
+        assert_eq!(warm.advisory_fuel_kwh, 0.0);
+        assert_eq!(warm.advisory_cost_gbp, warm.standing_charge_gbp);
+        assert_eq!(warm.advisory_effective_p_per_kwh, 0.0);
     }
 
     #[test]

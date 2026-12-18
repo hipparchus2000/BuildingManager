@@ -22,6 +22,9 @@
 //!   buildingmanager --bright [days]
 //!                              fetch half-hourly Bright data, merge
 //!                              weather archive, fit UA/C
+//!   buildingmanager --tariff   show the tariff in use (flat/time-of-use,
+//!                              standing charge) and the dated UK price-cap
+//!                              defaults it starts from
 //!   buildingmanager --demo     advisory demo on synthetic weather, no setup
 //!
 //! Settings live in `buildingmanager-settings.txt` next to the binary's
@@ -41,6 +44,7 @@ fn main() {
             serve(port);
         }
         Some("--demo") => demo(),
+        Some("--tariff") => tariff_cli(),
         Some("--import-csv") => import_csv_cli(
             args.get(2).map(|s| s.as_str()),
             args.get(3).map(|s| s.as_str()),
@@ -58,7 +62,7 @@ fn main() {
             bright_fetch_cli(&profile, days.clamp(1, 366));
         }
         Some("--help") | Some("-h") => {
-            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --demo    advisory demo, synthetic weather");
+            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --tariff   tariff in use + dated UK price-cap defaults\n  buildingmanager --demo    advisory demo, synthetic weather");
         }
         _ => wizard_cli(),
     }
@@ -170,17 +174,57 @@ fn wizard_cli() {
         .unwrap_or(20.5);
     let night_setback_c: f64 = ask("Night temperature °C", "16").parse().unwrap_or(16.0);
     let pet_home_alone = ask("Pet home alone in the day? y/n", "n").starts_with(['y', 'Y']);
-    let default_tariff = match heating {
-        Heating::GasBoiler => "6.5",
-        Heating::OilBoiler => "7.0",
-        _ => "25.0",
-    };
-    let tariff_p_per_kwh: f64 = ask(
-        &format!("Tariff p/kWh ({})", heating.fuel_name()),
-        default_tariff,
+    // Tariff (slice 6): flat or cheap-overnight time-of-use, standing
+    // charge included. Defaults are the dated UK price-cap average for
+    // the fuel — a starting point to edit from a bill, labelled as such.
+    let cap = Tariff::uk_default_for(heating);
+    println!("Tariff default: {}", cap.describe());
+    let two_rate = ask_choice(
+        "Tariff type",
+        &[
+            ("Flat rate (same price all day)", false),
+            ("Two-rate: cheap overnight hours (Economy 7 style)", true),
+        ],
+        0,
+    );
+    let day_rate: f64 = ask(
+        &format!(
+            "{} {} p/kWh",
+            if two_rate { "Day rate" } else { "Tariff" },
+            heating.fuel_name()
+        ),
+        &format!("{:.2}", cap.average_rate_p_per_kwh()),
     )
     .parse()
-    .unwrap_or(6.5);
+    .unwrap_or_else(|_| cap.average_rate_p_per_kwh());
+    let standing: f64 = ask(
+        "Standing charge p/day",
+        &format!("{:.2}", cap.standing_charge_p_per_day),
+    )
+    .parse()
+    .unwrap_or(cap.standing_charge_p_per_day);
+    let tariff = if two_rate {
+        let night_rate: f64 = ask("Cheap overnight rate p/kWh", "12.00")
+            .parse()
+            .unwrap_or(12.0);
+        let night_end: f64 = ask("Cheap hours end (hour, e.g. 7 for 00:00-07:00)", "7")
+            .parse()
+            .unwrap_or(7.0);
+        Tariff::two_rate(
+            day_rate,
+            night_rate,
+            0.0,
+            night_end,
+            standing,
+            "your two-rate tariff (check cheap hours on your bill — they vary by meter)",
+        )
+        .unwrap_or_else(|e| {
+            println!("{e} — using the flat rate instead.");
+            Tariff::flat(day_rate, standing, "your tariff")
+        })
+    } else {
+        Tariff::flat(day_rate, standing, "your tariff")
+    };
 
     let profile = HouseProfile {
         postcode,
@@ -196,8 +240,7 @@ fn wizard_cli() {
         night_setback_c,
         away_c: 13.0,
         pet_home_alone,
-        tariff_p_per_kwh,
-        standing_charge_p_per_day: 30.0,
+        tariff,
     };
     println!("\n— Check and start learning —");
     for line in profile.review_lines() {
@@ -293,9 +336,33 @@ fn example_profile() -> HouseProfile {
         night_setback_c: 16.0,
         away_c: 13.0,
         pet_home_alone: true,
-        tariff_p_per_kwh: 6.5,
-        standing_charge_p_per_day: 30.0,
+        tariff: Tariff::uk_default_for(Heating::GasBoiler),
     }
+}
+
+/// `--tariff`: what pricing is actually in use, and where the defaults
+/// came from. No account, no network — just the saved/example profile.
+fn tariff_cli() {
+    let (profile, is_saved) = load_profile(None);
+    println!(
+        "Tariff in use ({}): {}",
+        if is_saved {
+            "your saved house"
+        } else {
+            "example house — run the wizard to set up yours"
+        },
+        profile.tariff.describe()
+    );
+    println!(
+        "Built-in defaults are the Ofgem price-cap GB average (Direct Debit) for {}: gas {:.2}p/kWh + {:.2}p/day, electricity {:.2}p/kWh + {:.2}p/day. Cap rates change quarterly and vary by region — edit yours from a bill in the wizard or in {}.",
+        PRICE_CAP_DEFAULT_PERIOD,
+        PRICE_CAP_GAS.0,
+        PRICE_CAP_GAS.1,
+        PRICE_CAP_ELECTRICITY.0,
+        PRICE_CAP_ELECTRICITY.1,
+        settings_path()
+    );
+    println!("Advisory £ totals include the standing charge; time-of-use unit cost is priced at the band in force when the heat runs. Advisory only — nothing is switched.");
 }
 
 fn print_outlook(profile: &HouseProfile, forecast: &Forecast) {
@@ -342,13 +409,25 @@ fn print_outlook_with(profile: &HouseProfile, forecast: &Forecast, learned: Opti
         );
     }
     println!(
-        "\n{}-day fuel estimate: advisory {:.0} kWh (£{:.2}) vs dumb timer {:.0} kWh (£{:.2}) — {:+.1}% vs timer.",
+        "\n{}-day estimate: advisory {:.0} kWh, £{:.2} total (unit £{:.2} at effective {:.1}p/kWh + standing £{:.2}) vs dumb timer {:.0} kWh, £{:.2} total (unit £{:.2} at effective {:.1}p/kWh + standing £{:.2}).",
         outlook.days.len(),
         outlook.advisory_fuel_kwh,
         outlook.advisory_cost_gbp,
+        outlook.advisory_unit_cost_gbp,
+        outlook.advisory_effective_p_per_kwh,
+        outlook.standing_charge_gbp,
         outlook.dumb_fuel_kwh,
         outlook.dumb_cost_gbp,
+        outlook.dumb_unit_cost_gbp,
+        outlook.dumb_effective_p_per_kwh,
+        outlook.standing_charge_gbp,
+    );
+    println!(
+        "Advisory vs timer: {:+.1}% fuel, £{:+.2} over {} days (positive £ = advisory cheaper; standing charge is the same either way). Tariff: {}",
         -outlook.saving_pct,
+        outlook.saving_gbp,
+        outlook.days.len(),
+        outlook.tariff_description,
     );
     println!("Uncertainty: {}.", outlook.uncertainty_label);
     for note in &outlook.notes {
@@ -619,6 +698,10 @@ li{{margin:.6rem 0}}small{{color:#b9cdd6}}</style></head><body><main>
 <label>Bedrooms</label><input name="bedrooms" type="number" value="3" min="1" max="10">
 <label>Heating</label><select name="heating"><option value="gas">Gas boiler</option><option value="oil">Oil boiler</option><option value="heatpump">Heat pump</option><option value="storage">Storage heaters</option><option value="electric">Direct electric</option></select>
 <label>Comfort temperature °C</label><input name="comfort" type="number" step="0.5" value="20.5">
+<label>Tariff</label><select name="tariff_kind"><option value="flat">Flat rate</option><option value="tou">Two-rate: cheap overnight 00:00–07:00 (Economy 7 style)</option></select>
+<label>Unit rate p/kWh (day rate if two-rate; blank = UK price-cap average for your fuel)</label><input name="unit_rate" type="number" step="0.01" min="0">
+<label>Cheap overnight rate p/kWh (two-rate only)</label><input name="night_rate" type="number" step="0.01" min="0">
+<label>Standing charge p/day (blank = price-cap average)</label><input name="standing" type="number" step="0.01" min="0">
 <p><button>Estimate my house</button></p></form>
 <small>On your phone: Share → Add to Home Screen (iPhone) or ⋮ → Install app (Android).</small></div>
 {learning}<div class="card"><h2>How setup works</h2><ol>{steps}</ol></div>
@@ -677,6 +760,32 @@ fn estimate_page(query: &str) -> String {
     let comfort_c: f64 = param(query, "comfort")
         .and_then(|s| s.parse().ok())
         .unwrap_or(20.5);
+    // Tariff from the form, else the dated price-cap default for the fuel.
+    let cap = Tariff::uk_default_for(heating);
+    let unit_rate: f64 = param(query, "unit_rate")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| cap.average_rate_p_per_kwh());
+    let standing: f64 = param(query, "standing")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(cap.standing_charge_p_per_day);
+    let tariff = if param(query, "tariff_kind").as_deref() == Some("tou") {
+        let night_rate: f64 = param(query, "night_rate")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(12.0);
+        Tariff::two_rate(
+            unit_rate,
+            night_rate,
+            0.0,
+            7.0,
+            standing,
+            "your two-rate tariff (cheap 00:00-07:00 assumed — check your bill)",
+        )
+        .unwrap_or_else(|_| Tariff::flat(unit_rate, standing, "your tariff"))
+    } else if param(query, "unit_rate").is_some() || param(query, "standing").is_some() {
+        Tariff::flat(unit_rate, standing, "your tariff")
+    } else {
+        cap
+    };
     let profile = HouseProfile {
         postcode: postcode.clone(),
         house_type,
@@ -695,12 +804,7 @@ fn estimate_page(query: &str) -> String {
         night_setback_c: 16.0,
         away_c: 13.0,
         pet_home_alone: false,
-        tariff_p_per_kwh: if heating == Heating::GasBoiler {
-            6.5
-        } else {
-            25.0
-        },
-        standing_charge_p_per_day: 30.0,
+        tariff,
     };
     // Live weather end to end: postcode → coordinates → Open-Meteo
     // forecast → advisory outlook. On any failure, synthetic weather is
@@ -790,15 +894,23 @@ fn outlook_card_html(
         .map(|n| format!("<li>{}</li>", esc(n)))
         .collect();
     format!(
-        "<div class=card><h2>Next 7 days — advisory predictions</h2><p>{model_line}</p><p>{}</p><p><small>Source: {}. Advisory only — suggested start times, nothing is switched automatically.</small></p><table><tr><th>Date</th><th>Outside</th><th>Heat from (morning)</th><th>Heat from (evening)</th><th>Indoors 07:00 advisory/timer</th><th>Indoors 16:00 advisory/timer</th></tr>{rows}</table><p>{}-day fuel estimate: advisory {:.0} kWh (£{:.2}) vs dumb timer {:.0} kWh (£{:.2}) — {:+.1}% vs timer.</p><p>Uncertainty: {}.</p><ul>{notes}</ul></div>",
+        "<div class=card><h2>Next 7 days — advisory predictions</h2><p>{model_line}</p><p>{}</p><p><small>Source: {}. Advisory only — suggested start times, nothing is switched automatically.</small></p><table><tr><th>Date</th><th>Outside</th><th>Heat from (morning)</th><th>Heat from (evening)</th><th>Indoors 07:00 advisory/timer</th><th>Indoors 16:00 advisory/timer</th></tr>{rows}</table><p>{}-day estimate: advisory {:.0} kWh, <strong>£{:.2}</strong> total (unit £{:.2} at effective {:.1}p/kWh + standing £{:.2}) vs dumb timer {:.0} kWh, <strong>£{:.2}</strong> total (unit £{:.2} at effective {:.1}p/kWh + standing £{:.2}). Advisory vs timer: {:+.1}% fuel, £{:+.2} (positive £ = advisory cheaper).<br><small>Tariff: {}</small></p><p>Uncertainty: {}.</p><ul>{notes}</ul></div>",
         esc(weather_note),
         esc(&forecast.source),
         outlook.days.len(),
         outlook.advisory_fuel_kwh,
         outlook.advisory_cost_gbp,
+        outlook.advisory_unit_cost_gbp,
+        outlook.advisory_effective_p_per_kwh,
+        outlook.standing_charge_gbp,
         outlook.dumb_fuel_kwh,
         outlook.dumb_cost_gbp,
+        outlook.dumb_unit_cost_gbp,
+        outlook.dumb_effective_p_per_kwh,
+        outlook.standing_charge_gbp,
         -outlook.saving_pct,
+        outlook.saving_gbp,
+        esc(&outlook.tariff_description),
         esc(&outlook.uncertainty_label),
     )
 }

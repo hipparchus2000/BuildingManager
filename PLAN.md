@@ -21,7 +21,9 @@ One shared Rust core, three shells. No logic duplicated per platform.
 ```
 crates/bm-core/      pure Rust, zero dependencies
   postcode           UK postcode parse/normalise/validate
-  profile            house/heating/occupancy/tariff model + UA/C priors
+  profile            house/heating/occupancy model + UA/C priors
+  tariff             flat + time-of-use bands (whole-day, validated),
+                     standing charge, dated UK price-cap defaults
   wizard             onboarding step machine (same steps every shell)
   thermal            single-zone model + UA/C least-squares identification
   controller         deterministic, clamped 12–22 °C, anti-short-cycle
@@ -43,6 +45,7 @@ crates/bm-desktop/   Windows/Mac/Linux binary
   --import-csv       meter CSV [+ room-temp log] → UA/C fit → advisory
   --bright-setup     onboarding Bright login (stored only on device)
   --bright [days]    Glowmarkt fetch + archive merge → fit → advisory
+  --tariff           tariff in use + dated price-cap defaults
   --sample-csv       synthetic known-truth meter data (no account needed)
   --sample-room-csv  matching synthetic room-temperature log
   local web UI       serves the wizard + dashboard on the home LAN;
@@ -83,7 +86,10 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
    radiators or underfloor.
 5. **People & pets** — usual occupancy pattern, dog/cat home alone,
    comfort temperature, night setback, holiday frost setting.
-6. **Tariff** — p/kWh + standing charge, or "use UK average for now".
+6. **Tariff** — flat p/kWh or cheap-overnight two-rate (Economy 7 style),
+   plus standing charge, or the dated UK price-cap average for now
+   (labelled with its period; edit from a bill). £ totals always
+   include the standing charge.
 7. **Smart meter (optional)** — connect Bright at onboarding: the user's
    own login, stored only on the device (owner-only file), sent only to
    Glowmarkt over HTTPS; half-hourly data then arrive automatically.
@@ -174,9 +180,29 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
       200–245), C 38→40 MJ/K, indoor RMSE 0.92 °C, status fitted, ±10%;
       sparse (2-of-21-day) log stays preliminary. 25 core + 1 desktop
       tests. Advisory only.
-- [ ] Slice 6: native phone shells (Tauri Mobile iOS + Android) over the
+- [x] **Slice 6 (18 Dec 2026):** tariff/cost model — brought forward
+      ahead of native phone shells because £/week is the advisory
+      headline and it was wrong: one flat p/kWh, standing charge left
+      out of the 7-day total. Now flat or time-of-use bands covering
+      the whole local day (validated: no gaps/overlaps; cheap window
+      may wrap midnight; negative unit rates allowed, negative standing
+      charge refused), unit cost priced per 15-minute step at the band
+      in force, £ totals include standing charge with unit/standing
+      split, £ saving and effective p/kWh (advisory vs dumb timer) in
+      CLI + dashboard. Defaults are the dated Ofgem price-cap GB
+      average (Direct Debit, 1 Oct–31 Dec 2026: gas 7.97p/kWh +
+      29.68p/day, electricity 26.32p/kWh + 54.83p/day; oil labelled
+      estimate, no cap) — a starting point to edit from a bill, never
+      passed off as the user's tariff. Wizard + web form ask flat vs
+      two-rate; `--tariff` shows what is in use; settings round-trip
+      bands with legacy flat keys kept for older builds, and pre-slice-6
+      settings still load. Verified live locally: demo gas week
+      £74.08 total incl. £2.08 standing; two-rate storage example
+      effective 23.6p/kWh advisory vs 25.7p timer. 29 core + 1 desktop
+      tests. Advisory only; cost changes advice, never switches heating.
+- [ ] Slice 7: native phone shells (Tauri Mobile iOS + Android) over the
       same core; push notifications ("house cold, dog home").
-- [ ] Slice 7: thermostat integrations (read-only first), opt-in control,
+- [ ] Slice 8: thermostat integrations (read-only first), opt-in control,
       signed desktop installers (Windows/macOS/Linux), auto-update.
 - [ ] Later: multi-room model (Python prototype retired 17 Dec 2026, in git history), LLM supervisor
       suggestions (bounded, logged), other countries.

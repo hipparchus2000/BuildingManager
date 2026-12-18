@@ -48,11 +48,21 @@ the fit "fitted" status instead of "preliminary". Indoor RMSE is
 reported. `--sample-room-csv` writes the synthetic log matching
 `--sample-csv` (known house: UA 210 recovered as 220, interval
 200–245, fitted, ±10%).
+Slice 6 (18 Dec 2026): tariff/cost model — flat or time-of-use
+(Economy 7-style cheap overnight) rate bands plus standing charge,
+priced per 15-minute step at the band in force, so the 7-day advisory
+shows £/week including standing charge (unit/standing split, £ saving
+and effective p/kWh vs the dumb timer) in the CLI and dashboard.
+Defaults are the dated Ofgem price-cap GB average for
+1 Oct–31 Dec 2026 (gas 7.97p/kWh + 29.68p/day, electricity
+26.32p/kWh + 54.83p/day, Direct Debit) — edit from your bill in the
+wizard/web form; `cargo run -p bm-desktop -- --tariff` shows what is
+in use. Older settings files still load.
 
 ## Contents
 - `PLAN.md` — product plan and roadmap
 - `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal model + UA/C fit, meter-CSV learning loop, safety controller, weather, advisory
-- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding), `--serve` web UI/PWA, `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--demo`
+- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff), `--serve` web UI/PWA, `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--demo`
 - `apps/mobile/` — iOS + Android plan (PWA now, native shells later)
 - `scenarios/` — example presence/heating scenarios (JSON, for the Rust simulator)
 
