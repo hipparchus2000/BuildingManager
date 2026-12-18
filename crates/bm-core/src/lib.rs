@@ -485,7 +485,7 @@ impl WizardStep {
 
 /// Single-zone grey-box model: dT/dt = (Q − UA·(T_in − T_out)) / C.
 /// Same equations as simulator/identify.py, ported to the shared core.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThermalModel {
     pub ua_w_per_k: f64,
     pub c_j_per_k: f64,
@@ -903,9 +903,10 @@ pub fn synthetic_forecast() -> Forecast {
 
 // ---------------------------------------------------------------- advisory
 
-/// How much the house model can be trusted, in plain words. Slice 2 is
-/// prior-only (wizard estimates, nothing measured yet); slice 3's learning
-/// loop narrows this. Uncertainty is shown, never hidden.
+/// How much the house model can be trusted, in plain words. Before any
+/// meter import this is prior-only (wizard estimates, ±30%); the slice-3
+/// learning loop narrows it as data earn that. Uncertainty is shown,
+/// never hidden.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LearningState {
     pub uncertainty_pct: f64,
@@ -983,7 +984,19 @@ pub fn advisory_outlook(
     model: &ThermalModel,
     forecast: &Forecast,
 ) -> AdvisoryOutlook {
-    let learning = LearningState::prior_only();
+    advisory_outlook_with_learning(profile, model, forecast, &LearningState::prior_only())
+}
+
+/// Advisory outlook with an explicit learning state — the fitted model
+/// and its honest uncertainty once meter data have been imported
+/// (slice 3), or the prior-only state before that.
+pub fn advisory_outlook_with_learning(
+    profile: &HouseProfile,
+    model: &ThermalModel,
+    forecast: &Forecast,
+    learning: &LearningState,
+) -> AdvisoryOutlook {
+    let learning = learning.clone();
     let advisory = simulate(profile, model, forecast, true);
     let dumb = simulate(profile, model, forecast, false);
     let summaries = forecast.daily_summaries();
@@ -1258,6 +1271,1031 @@ fn must_start_now(
         t = model.step(t, t_out_at(step + s), q, STEP_HOURS);
     }
     t < profile.comfort_c - 0.2
+}
+
+// ---------------------------------------------------------------- learning
+//
+// Slice 3: the learning loop. Import half-hourly smart-meter data in the
+// Bright/Glowmarkt merged-export shape proven in the retired Python
+// prototype (`timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c`, optional
+// `t_in_c`), fit UA/C with a profile-likelihood-style interval, and feed
+// the fitted model + honest uncertainty into the advisory outlook.
+// Blank gas means "not reported yet", never zero. Advisory only: a fit
+// changes predictions, never switches anything, and the deterministic
+// controller limits still clamp every setpoint.
+
+/// One half-hour of imported meter data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeterRow {
+    pub timestamp: String,
+    /// Minutes since the Unix epoch (UTC), for ordering/span/gaps.
+    pub epoch_minutes: i64,
+    pub gas_kwh: Option<f64>,
+    pub elec_kwh: Option<f64>,
+    pub t_out_c: Option<f64>,
+    pub t_in_c: Option<f64>,
+}
+
+/// A parsed CSV import, with the honesty bookkeeping shown to the user:
+/// what was dropped and why is reported, never silently swallowed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeterImport {
+    pub rows: Vec<MeterRow>,
+    pub total_rows: usize,
+    pub blank_fuel_rows: usize,
+    pub duplicate_rows: usize,
+    pub skipped_rows: usize,
+    pub warnings: Vec<String>,
+}
+
+fn norm_header(h: &str) -> String {
+    h.trim()
+        .trim_matches('"')
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+fn find_col(headers: &[String], aliases: &[&str]) -> Option<usize> {
+    headers.iter().position(|h| aliases.contains(&h.as_str()))
+}
+
+fn csv_fields(line: &str) -> Vec<String> {
+    // The Bright merged shape has no quoted commas; strip simple quotes.
+    line.split(',')
+        .map(|f| f.trim().trim_matches('"').trim().to_string())
+        .collect()
+}
+
+fn parse_opt_number(s: Option<&String>) -> Option<f64> {
+    let s = s?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("null") || s.eq_ignore_ascii_case("none") || s == "-"
+    {
+        return None;
+    }
+    s.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Days from civil date (Howard Hinnant's algorithm), no date dependency.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Parse an ISO-ish timestamp (`2026-12-18T07:30:00+00:00`, `...Z`, or
+/// `2026-12-18 07:30`) to epoch minutes UTC. Naive stamps are taken as
+/// UTC — the Bright merged export is `timestamp_utc`, and we say so.
+pub fn parse_timestamp_minutes(raw: &str) -> Option<i64> {
+    let s = raw.trim().trim_matches('"');
+    if s.len() < 16 {
+        return None;
+    }
+    let date = &s[0..10];
+    let mut dp = date.split('-');
+    let (y, mo, d): (i64, i64, i64) = (
+        dp.next()?.parse().ok()?,
+        dp.next()?.parse().ok()?,
+        dp.next()?.parse().ok()?,
+    );
+    if !(1970..=2100).contains(&y) || !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let time = s[10..].trim_start_matches(['T', ' ']);
+    let (hh, mm): (i64, i64) = (time.get(0..2)?.parse().ok()?, time.get(3..5)?.parse().ok()?);
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    // UTC offset suffix, if present: +hh:mm / -hh:mm / Z.
+    let mut offset_min: i64 = 0;
+    if let Some(pos) = time.rfind(['+', '-']) {
+        if pos > 4 {
+            let off = &time[pos..];
+            let sign: i64 = if off.starts_with('-') { -1 } else { 1 };
+            let oh: i64 = off.get(1..3).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let om: i64 = off.get(4..6).and_then(|v| v.parse().ok()).unwrap_or(0);
+            offset_min = sign * (oh * 60 + om);
+        }
+    }
+    Some(days_from_civil(y, mo, d) * 1440 + hh * 60 + mm - offset_min)
+}
+
+fn format_epoch_minutes(epoch_minutes: i64) -> String {
+    let days = epoch_minutes.div_euclid(1440);
+    let mins = epoch_minutes.rem_euclid(1440);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:00+00:00",
+        mins / 60,
+        mins % 60
+    )
+}
+
+/// Parse half-hourly meter CSV in the Bright/Glowmarkt merged shape.
+/// Header aliases are accepted for supplier exports with the same columns
+/// under slightly different names. Rows are sorted; duplicate timestamps
+/// keep the last row and are counted; blank fuel is "not reported yet",
+/// not zero, and is counted separately.
+pub fn parse_meter_csv(text: &str) -> Result<MeterImport, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let header_line = lines.next().ok_or_else(|| "the CSV is empty".to_string())?;
+    let headers: Vec<String> = csv_fields(header_line)
+        .iter()
+        .map(|h| norm_header(h))
+        .collect();
+    let ts_col = find_col(
+        &headers,
+        &[
+            "timestamputc",
+            "timestamp",
+            "datetime",
+            "start",
+            "periodstart",
+            "date",
+        ],
+    )
+    .ok_or_else(|| {
+        "no timestamp column found — expected the Bright merged shape: \
+         timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c"
+            .to_string()
+    })?;
+    let gas_col = find_col(
+        &headers,
+        &["gaskwh30m", "gaskwh", "gas", "gasconsumptionkwh"],
+    );
+    let elec_col = find_col(
+        &headers,
+        &[
+            "eleckwh30m",
+            "eleckwh",
+            "electricitykwh30m",
+            "electricitykwh",
+            "elec",
+        ],
+    );
+    if gas_col.is_none() && elec_col.is_none() {
+        return Err(
+            "no gas_kwh_30m or elec_kwh_30m column found — expected the Bright \
+             merged shape: timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c"
+                .to_string(),
+        );
+    }
+    let tout_col = find_col(
+        &headers,
+        &[
+            "toutc",
+            "tout",
+            "outsidetempc",
+            "outdoortemperaturec",
+            "temperatureoutsidec",
+        ],
+    );
+    let tin_col = find_col(&headers, &["tinc", "tin", "insidetempc", "roomtempc"]);
+
+    let mut import = MeterImport {
+        rows: Vec::new(),
+        total_rows: 0,
+        blank_fuel_rows: 0,
+        duplicate_rows: 0,
+        skipped_rows: 0,
+        warnings: Vec::new(),
+    };
+    if tout_col.is_none() {
+        import.warnings.push(
+            "no t_out_c (outside temperature) column: the house cannot be fitted \
+             from energy alone — merge outside temperatures for the postcode first"
+                .to_string(),
+        );
+    }
+    for line in lines {
+        import.total_rows += 1;
+        let f = csv_fields(line);
+        let get = |col: Option<usize>| col.and_then(|c| f.get(c));
+        let Some(ts_raw) = f.get(ts_col) else {
+            import.skipped_rows += 1;
+            continue;
+        };
+        let Some(epoch_minutes) = parse_timestamp_minutes(ts_raw) else {
+            import.skipped_rows += 1;
+            continue;
+        };
+        let gas_kwh = parse_opt_number(get(gas_col));
+        let elec_kwh = parse_opt_number(get(elec_col));
+        if gas_kwh.map_or(false, |v| v < 0.0) || elec_kwh.map_or(false, |v| v < 0.0) {
+            import.skipped_rows += 1; // negative energy is a corrupt row
+            continue;
+        }
+        // Blank primary fuel = not reported yet (elec may still be there).
+        if (gas_col.is_some() && gas_kwh.is_none()) || (gas_col.is_none() && elec_kwh.is_none()) {
+            import.blank_fuel_rows += 1;
+        }
+        import.rows.push(MeterRow {
+            timestamp: ts_raw.clone(),
+            epoch_minutes,
+            gas_kwh,
+            elec_kwh,
+            t_out_c: parse_opt_number(get(tout_col)),
+            t_in_c: parse_opt_number(get(tin_col)),
+        });
+    }
+    import.rows.sort_by_key(|r| r.epoch_minutes);
+    let before = import.rows.len();
+    import.rows.dedup_by(|b, a| {
+        // dedup_by passes (later, earlier); keep the later row's values.
+        if a.epoch_minutes == b.epoch_minutes {
+            *a = b.clone();
+            true
+        } else {
+            false
+        }
+    });
+    import.duplicate_rows = before - import.rows.len();
+    if import.rows.is_empty() {
+        return Err(format!(
+            "no usable rows in the CSV ({} data rows, {} skipped)",
+            import.total_rows, import.skipped_rows
+        ));
+    }
+    Ok(import)
+}
+
+/// The fitted house, with everything needed to say how much to trust it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FitReport {
+    pub model: ThermalModel,
+    /// UA range whose fit objective is within 5% of the best (W/K).
+    pub ua_interval_5pct: (f64, f64),
+    pub ua_interval_10pct: (f64, f64),
+    /// Half-hourly fuel RMSE of the best fit, kWh per 30 min.
+    pub fuel_rmse_kwh_30m: f64,
+    pub rows_used: usize,
+    pub span_days: f64,
+    pub first_timestamp: String,
+    pub last_timestamp: String,
+    pub fuel_kwh_total: f64,
+    pub elec_kwh_total: f64,
+    pub fuel_name: String,
+    pub t_out_min_c: f64,
+    pub t_out_max_c: f64,
+    pub t_out_mean_c: f64,
+    pub cold_hours_below_5c: f64,
+    pub t_in_points: usize,
+    pub heating_windows: usize,
+    /// "fitted" only when the data earn it; otherwise "preliminary".
+    pub status: String,
+    pub status_reasons: Vec<String>,
+    pub learning: LearningState,
+    /// (date, actual fuel kWh, model fuel kWh) per day.
+    pub daily: Vec<(String, f64, f64)>,
+}
+
+impl FitReport {
+    pub fn report_lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!(
+                "Data: {} usable half-hours, {} to {} ({:.1} days), {:.1} kWh {} total.",
+                self.rows_used,
+                self.first_timestamp,
+                self.last_timestamp,
+                self.span_days,
+                self.fuel_kwh_total,
+                self.fuel_name
+            ),
+            format!(
+                "Outside temperature {:.1} to {:.1} °C (mean {:.1}), {:.0} hours below 5 °C, {} heating periods, {} indoor-temperature points.",
+                self.t_out_min_c,
+                self.t_out_max_c,
+                self.t_out_mean_c,
+                self.cold_hours_below_5c,
+                self.heating_windows,
+                self.t_in_points
+            ),
+            format!(
+                "Fit ({}): heat loss UA {:.0} W/K (5% profile interval {:.0}–{:.0}, 10% {:.0}–{:.0}), thermal mass {:.0} MJ/K, cooling time constant {:.0} hours.",
+                self.status,
+                self.model.ua_w_per_k,
+                self.ua_interval_5pct.0,
+                self.ua_interval_5pct.1,
+                self.ua_interval_10pct.0,
+                self.ua_interval_10pct.1,
+                self.model.c_j_per_k / 1.0e6,
+                self.model.tau_hours()
+            ),
+            format!(
+                "Half-hourly {} prediction error (RMSE) {:.2} kWh. Boiler efficiency/COP is assumed from setup, not measured — it is entangled with the thermal mass.",
+                self.fuel_name, self.fuel_rmse_kwh_30m
+            ),
+            format!("Uncertainty: {}.", self.learning.label),
+        ];
+        if !self.status_reasons.is_empty() {
+            lines.push(format!(
+                "Preliminary because: {}.",
+                self.status_reasons.join("; ")
+            ));
+        }
+        lines.push(
+            "Advisory only: this fit changes predictions and suggested start times; \
+             it never switches heating, and setpoints stay clamped to 12–22 °C."
+                .to_string(),
+        );
+        lines
+    }
+}
+
+/// Contiguous fuel-burst windows (allow one quiet half-hour inside a
+/// burst — boilers cycle). Window index per row, -1 when heating is off.
+fn heating_windows(fuel: &[f64]) -> (Vec<i32>, usize) {
+    // A quiet half-hour belongs to a burst only when heating resumes
+    // after it (boiler cycling); a trailing quiet half-hour is the end
+    // of the burst, and modelling heat into it would wreck the fit.
+    let mut win = vec![-1i32; fuel.len()];
+    let (mut w, mut i) = (-1i32, 0usize);
+    while i < fuel.len() {
+        if fuel[i] > 0.05 {
+            w += 1;
+            let mut j = i;
+            while j < fuel.len() {
+                if fuel[j] > 0.05 {
+                    win[j] = w;
+                    j += 1;
+                } else if j + 1 < fuel.len() && fuel[j + 1] > 0.05 {
+                    win[j] = w;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    (win, (w + 1).max(0) as usize)
+}
+
+struct FitSim {
+    objective: f64,
+    fuel_rmse: f64,
+    fuel_model: Vec<f64>,
+    /// Indoor temperature at the start of each row (for segment scoring).
+    states: Vec<f64>,
+}
+
+/// Simulate the single-zone house against the imported series. The
+/// thermostat setpoint is inferred per heating window (the timer schedule
+/// is not in the meter data); fuel use is the dependent variable, exactly
+/// as in the Python prototype this ports.
+#[allow(clippy::too_many_arguments)]
+fn simulate_fit(
+    profile: &HouseProfile,
+    rows: &[MeterRow],
+    fuel: &[f64],
+    win: &[i32],
+    ua: f64,
+    c_mj: f64,
+    ta0: f64,
+    setpoints: &[f64],
+    fuel_is_elec: bool,
+) -> FitSim {
+    let c = c_mj * 1.0e6;
+    let eta = profile.heating.efficiency();
+    let p_max = profile.heating.typical_output_watts();
+    let mut ta = ta0;
+    let (mut sse, mut tin_sse, mut tin_n) = (0.0, 0.0, 0usize);
+    let mut fuel_model = Vec::with_capacity(rows.len());
+    let mut states = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        states.push(ta);
+        let tout = row.t_out_c.unwrap_or(5.0);
+        // Electricity used in the house mostly ends up as heat gains
+        // (unless electricity is itself the heating fuel).
+        let gains = if fuel_is_elec {
+            0.0
+        } else {
+            0.9 * row.elec_kwh.unwrap_or(0.0) * 2000.0
+        };
+        let tset = if win[i] >= 0 {
+            Some(setpoints[win[i] as usize])
+        } else {
+            None
+        };
+        let mut model_kwh = 0.0;
+        for _ in 0..2 {
+            // 2 x 15-minute substeps per half hour.
+            let ph = match tset {
+                Some(ts) => {
+                    let ff = 0.3 * ua * (ts - tout).max(0.0);
+                    (ff + 2500.0 * (ts - ta)).clamp(0.0, p_max)
+                }
+                None => 0.0,
+            };
+            model_kwh += ph / eta * 900.0 / 3.6e6;
+            ta += 900.0 * (ph + gains - ua * (ta - tout)) / c;
+        }
+        sse += (model_kwh - fuel[i]).powi(2);
+        if let Some(tin) = row.t_in_c {
+            tin_sse += (states[i] - tin).powi(2);
+            tin_n += 1;
+        }
+        fuel_model.push(model_kwh);
+    }
+    let fuel_rmse = (sse / rows.len().max(1) as f64).sqrt();
+    let objective = if tin_n > 0 {
+        fuel_rmse + 0.5 * (tin_sse / tin_n as f64).sqrt()
+    } else {
+        fuel_rmse
+    };
+    FitSim {
+        objective,
+        fuel_rmse,
+        fuel_model,
+        states,
+    }
+}
+
+/// Fuel SSE over rows[start..end] from a cached state — scores a trial
+/// setpoint on its window plus a 24 h tail instead of re-simulating the
+/// whole series (the Python prototype's segment trick). The accepted
+/// setpoint is always re-scored with the exact full simulation.
+#[allow(clippy::too_many_arguments)]
+fn segment_sse(
+    profile: &HouseProfile,
+    rows: &[MeterRow],
+    fuel: &[f64],
+    win: &[i32],
+    ua: f64,
+    c_mj: f64,
+    setpoints: &[f64],
+    fuel_is_elec: bool,
+    start: usize,
+    end: usize,
+    ta_start: f64,
+) -> f64 {
+    let c = c_mj * 1.0e6;
+    let eta = profile.heating.efficiency();
+    let p_max = profile.heating.typical_output_watts();
+    let mut ta = ta_start;
+    let mut sse = 0.0;
+    for i in start..end.min(rows.len()) {
+        let row = &rows[i];
+        let tout = row.t_out_c.unwrap_or(5.0);
+        let gains = if fuel_is_elec {
+            0.0
+        } else {
+            0.9 * row.elec_kwh.unwrap_or(0.0) * 2000.0
+        };
+        let tset = if win[i] >= 0 {
+            Some(setpoints[win[i] as usize])
+        } else {
+            None
+        };
+        let mut model_kwh = 0.0;
+        for _ in 0..2 {
+            let ph = match tset {
+                Some(ts) => {
+                    let ff = 0.3 * ua * (ts - tout).max(0.0);
+                    (ff + 2500.0 * (ts - ta)).clamp(0.0, p_max)
+                }
+                None => 0.0,
+            };
+            model_kwh += ph / eta * 900.0 / 3.6e6;
+            ta += 900.0 * (ph + gains - ua * (ta - tout)) / c;
+        }
+        sse += (model_kwh - fuel[i]).powi(2);
+    }
+    sse
+}
+
+/// Per-window setpoint coordinate descent for one (UA, C, ta0) candidate.
+#[allow(clippy::too_many_arguments)]
+fn descend_setpoints(
+    profile: &HouseProfile,
+    rows: &[MeterRow],
+    fuel: &[f64],
+    win: &[i32],
+    n_win: usize,
+    ua: f64,
+    c_mj: f64,
+    ta0: f64,
+    fuel_is_elec: bool,
+) -> FitSim {
+    const CANDIDATES: [f64; 8] = [14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0];
+    let mut sets = vec![19.0f64; n_win];
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(n_win);
+    for w in 0..n_win as i32 {
+        let idx: Vec<usize> = (0..rows.len()).filter(|&i| win[i] == w).collect();
+        if idx.is_empty() {
+            spans.push((0, 0));
+        } else {
+            spans.push((idx[0], (idx[idx.len() - 1] + 1 + 48).min(rows.len())));
+        }
+    }
+    let mut sim = simulate_fit(profile, rows, fuel, win, ua, c_mj, ta0, &sets, fuel_is_elec);
+    for _round in 0..2 {
+        let mut improved = false;
+        for w in 0..n_win {
+            let (start, end) = spans[w];
+            if start >= end {
+                continue;
+            }
+            let base = segment_sse(
+                profile,
+                rows,
+                fuel,
+                win,
+                ua,
+                c_mj,
+                &sets,
+                fuel_is_elec,
+                start,
+                end,
+                sim.states[start],
+            );
+            let (mut best_s, mut best_sse) = (sets[w], base);
+            for cand in CANDIDATES {
+                if (cand - sets[w]).abs() < 1e-9 {
+                    continue;
+                }
+                let mut trial = sets.clone();
+                trial[w] = cand;
+                let s = segment_sse(
+                    profile,
+                    rows,
+                    fuel,
+                    win,
+                    ua,
+                    c_mj,
+                    &trial,
+                    fuel_is_elec,
+                    start,
+                    end,
+                    sim.states[start],
+                );
+                if s < best_sse - 1e-9 {
+                    best_s = cand;
+                    best_sse = s;
+                }
+            }
+            if (best_s - sets[w]).abs() > 1e-9 {
+                sets[w] = best_s;
+                improved = true;
+                sim = simulate_fit(profile, rows, fuel, win, ua, c_mj, ta0, &sets, fuel_is_elec);
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+    sim
+}
+
+/// Fit UA/C to imported half-hourly data. Stage A grids (UA, C, initial
+/// indoor temperature) at a fixed setpoint; the best few at each UA then
+/// get per-window setpoint descent, so the UA profile — objective vs UA —
+/// is compared like-for-like. The reported interval is every UA whose
+/// best objective is within 5% (and 10%) of the overall best: a flat
+/// profile means "not identifiable yet", whatever the point estimate says.
+pub fn fit_meter_data(profile: &HouseProfile, import: &MeterImport) -> Result<FitReport, String> {
+    // Fuel series: gas when present (the Bright norm), else electricity
+    // for electrically heated houses.
+    let any_gas = import.rows.iter().any(|r| r.gas_kwh.is_some());
+    let fuel_is_elec = !any_gas;
+    let usable: Vec<MeterRow> = import
+        .rows
+        .iter()
+        .filter(|r| {
+            r.t_out_c.is_some()
+                && if fuel_is_elec {
+                    r.elec_kwh.is_some()
+                } else {
+                    r.gas_kwh.is_some()
+                }
+        })
+        .cloned()
+        .collect();
+    if usable.len() < 48 {
+        return Err(format!(
+            "only {} usable half-hours (fuel + outside temperature) — at least 48 \
+             are needed to attempt a fit, and 1–2 weeks to trust it. Blank fuel \
+             rows ({}) are 'not reported yet', not zero.",
+            usable.len(),
+            import.blank_fuel_rows
+        ));
+    }
+    let fuel: Vec<f64> = usable
+        .iter()
+        .map(|r| {
+            if fuel_is_elec {
+                r.elec_kwh.unwrap_or(0.0)
+            } else {
+                r.gas_kwh.unwrap_or(0.0)
+            }
+        })
+        .collect();
+    let (win, n_win) = heating_windows(&fuel);
+    if n_win == 0 {
+        return Err(
+            "no heating periods in the data (fuel never above 0.05 kWh per half hour) — \
+             nothing to fit against"
+                .to_string(),
+        );
+    }
+
+    const UA_GRID: [f64; 12] = [
+        50.0, 70.0, 90.0, 115.0, 145.0, 180.0, 220.0, 270.0, 330.0, 400.0, 480.0, 580.0,
+    ];
+    const C_GRID_MJ: [f64; 10] = [4.0, 7.0, 11.0, 17.0, 26.0, 40.0, 62.0, 95.0, 145.0, 220.0];
+    const TA0_GRID: [f64; 3] = [14.5, 16.5, 19.0];
+
+    // Stage A: full grid, setpoints fixed at comfort.
+    let fixed_sets = vec![profile.comfort_c.clamp(MIN_SETPOINT_C, MAX_SETPOINT_C); n_win];
+    let mut stage_a: Vec<(f64, f64, f64, f64)> = Vec::new(); // (objective, ua, c_mj, ta0)
+    for &ua in &UA_GRID {
+        for &c_mj in &C_GRID_MJ {
+            for &ta0 in &TA0_GRID {
+                let sim = simulate_fit(
+                    profile,
+                    &usable,
+                    &fuel,
+                    &win,
+                    ua,
+                    c_mj,
+                    ta0,
+                    &fixed_sets,
+                    fuel_is_elec,
+                );
+                stage_a.push((sim.objective, ua, c_mj, ta0));
+            }
+        }
+    }
+    // Keep the best few at each UA for descent (profile like-for-like).
+    let mut candidates: Vec<(f64, f64, f64)> = Vec::new(); // (ua, c_mj, ta0)
+    for &ua in &UA_GRID {
+        let mut at_ua: Vec<&(f64, f64, f64, f64)> = stage_a.iter().filter(|r| r.1 == ua).collect();
+        at_ua.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        for r in at_ua.iter().take(4) {
+            candidates.push((r.1, r.2, r.3));
+        }
+    }
+    // If indoor temperatures were imported, the direct least-squares fit
+    // is another candidate (snapped to the grid so the profile stays
+    // comparable).
+    let tin_points = usable.iter().filter(|r| r.t_in_c.is_some()).count();
+    if tin_points >= 48 && tin_points * 5 >= usable.len() * 4 {
+        let hours: Vec<f64> = usable
+            .iter()
+            .map(|r| (r.epoch_minutes - usable[0].epoch_minutes) as f64 / 60.0)
+            .collect();
+        let tin: Vec<f64> = usable
+            .iter()
+            .map(|r| r.t_in_c.unwrap_or(f64::NAN))
+            .collect();
+        let tout: Vec<f64> = usable.iter().map(|r| r.t_out_c.unwrap_or(5.0)).collect();
+        let eta = profile.heating.efficiency();
+        let qw: Vec<f64> = fuel.iter().map(|f| f * eta * 2000.0).collect();
+        if tin.iter().all(|v| v.is_finite()) {
+            if let Some((direct, _r2)) = fit_ua_c(&hours, &tin, &tout, &qw) {
+                let snap = |grid: &[f64], v: f64| {
+                    *grid
+                        .iter()
+                        .min_by(|a, b| (v - **a).abs().partial_cmp(&(v - **b).abs()).unwrap())
+                        .unwrap()
+                };
+                candidates.push((
+                    snap(&UA_GRID, direct.ua_w_per_k),
+                    snap(&C_GRID_MJ, direct.c_j_per_k / 1.0e6),
+                    tin[0].clamp(12.0, 22.0),
+                ));
+            }
+        }
+    }
+
+    // Stage B: setpoint descent for every candidate.
+    let mut results: Vec<(f64, f64, f64, FitSim)> = Vec::new(); // (objective, ua, c_mj, sim)
+    for (ua, c_mj, ta0) in candidates {
+        let sim = descend_setpoints(
+            profile,
+            &usable,
+            &fuel,
+            &win,
+            n_win,
+            ua,
+            c_mj,
+            ta0,
+            fuel_is_elec,
+        );
+        results.push((sim.objective, ua, c_mj, sim));
+    }
+    results.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let (best_obj, best_ua, best_c_mj, _) = results[0];
+    let profile_interval = |frac: f64| -> (f64, f64) {
+        let near: Vec<f64> = results
+            .iter()
+            .filter(|r| r.0 <= best_obj * (1.0 + frac))
+            .map(|r| r.1)
+            .collect();
+        let lo = near.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = near.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        // Never claim precision finer than the search grid: expand each
+        // end by half the distance to the neighbouring grid UA. A sharp
+        // profile on clean data is grid resolution, not certainty —
+        // model error (one zone, assumed efficiency) dominates in reality
+        // and is carried in the uncertainty percentage instead.
+        let lo_exp = UA_GRID
+            .iter()
+            .copied()
+            .filter(|&g| g < lo)
+            .last()
+            .map_or(lo, |prev| lo - (lo - prev) / 2.0);
+        let hi_exp = UA_GRID
+            .iter()
+            .copied()
+            .find(|&g| g > hi)
+            .map_or(hi, |next| hi + (next - hi) / 2.0);
+        (lo_exp, hi_exp)
+    };
+    let ua_interval_5pct = profile_interval(0.05);
+    let ua_interval_10pct = profile_interval(0.10);
+    let best_sim = &results[0].3;
+
+    let span_days =
+        (usable[usable.len() - 1].epoch_minutes - usable[0].epoch_minutes) as f64 / 1440.0;
+    let touts: Vec<f64> = usable.iter().map(|r| r.t_out_c.unwrap_or(5.0)).collect();
+    let cold_hours = touts.iter().filter(|&&t| t < 5.0).count() as f64 / 2.0;
+    let mut daily: Vec<(String, f64, f64)> = Vec::new();
+    for (i, row) in usable.iter().enumerate() {
+        let date = row
+            .timestamp
+            .get(0..10)
+            .unwrap_or(&row.timestamp)
+            .to_string();
+        if daily.last().map(|d: &(String, f64, f64)| d.0.as_str()) != Some(date.as_str()) {
+            daily.push((date, 0.0, 0.0));
+        }
+        let d = daily.last_mut().unwrap();
+        d.1 += fuel[i];
+        d.2 += best_sim.fuel_model[i];
+    }
+
+    // Status and uncertainty: earned, not asserted (Python prototype rules).
+    let mut reasons: Vec<String> = Vec::new();
+    if span_days < 14.0 {
+        reasons.push(format!(
+            "only {span_days:.1} days of data (want at least 14)"
+        ));
+    }
+    if cold_hours < 48.0 {
+        reasons.push(format!(
+            "only {cold_hours:.0} hours below 5 °C outside (want at least 48 hours of cold weather)"
+        ));
+    }
+    let interval_width_frac = (ua_interval_5pct.1 - ua_interval_5pct.0) / best_ua.max(1.0);
+    if interval_width_frac > 0.6 {
+        reasons.push(format!(
+            "heat-loss profile interval is wide ({:.0}–{:.0} W/K, {:.0}% of the estimate) — the data do not pin the house down yet",
+            ua_interval_5pct.0,
+            ua_interval_5pct.1,
+            interval_width_frac * 100.0
+        ));
+    }
+    if tin_points == 0 {
+        reasons.push(
+            "no indoor-temperature series (room temperature is what separates fast and slow cooling)"
+                .to_string(),
+        );
+    }
+    let status = if reasons.is_empty() {
+        "fitted"
+    } else {
+        "preliminary"
+    }
+    .to_string();
+
+    let interval_half_pct = interval_width_frac * 50.0;
+    let mut uncertainty = interval_half_pct.max(8.0);
+    if span_days < 7.0 {
+        uncertainty = uncertainty.max(25.0);
+    } else if span_days < 14.0 {
+        uncertainty = uncertainty.max(18.0);
+    }
+    if cold_hours < 48.0 {
+        uncertainty = uncertainty.max(15.0);
+    }
+    if tin_points == 0 {
+        uncertainty = uncertainty.max(12.0);
+    }
+    let uncertainty_pct = uncertainty.min(30.0);
+    let label = if status == "fitted" {
+        format!(
+            "knows your house — estimates ±{uncertainty_pct:.0}% (fitted from {span_days:.0} days of meter data)"
+        )
+    } else if span_days >= 7.0 {
+        format!(
+            "learning — estimates ±{uncertainty_pct:.0}% (preliminary fit from {span_days:.0} days of meter data, not yet proven)"
+        )
+    } else {
+        format!(
+            "still learning — estimates ±{uncertainty_pct:.0}% (preliminary fit from only {span_days:.1} days of meter data)"
+        )
+    };
+
+    Ok(FitReport {
+        model: ThermalModel {
+            ua_w_per_k: best_ua.clamp(30.0, 800.0),
+            c_j_per_k: (best_c_mj * 1.0e6).clamp(3.0e6, 300.0e6),
+        },
+        ua_interval_5pct,
+        ua_interval_10pct,
+        fuel_rmse_kwh_30m: best_sim.fuel_rmse,
+        rows_used: usable.len(),
+        span_days,
+        first_timestamp: usable[0].timestamp.clone(),
+        last_timestamp: usable[usable.len() - 1].timestamp.clone(),
+        fuel_kwh_total: fuel.iter().sum(),
+        elec_kwh_total: usable.iter().map(|r| r.elec_kwh.unwrap_or(0.0)).sum(),
+        fuel_name: if fuel_is_elec {
+            "electricity".to_string()
+        } else {
+            "gas".to_string()
+        },
+        t_out_min_c: touts.iter().copied().fold(f64::INFINITY, f64::min),
+        t_out_max_c: touts.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        t_out_mean_c: touts.iter().sum::<f64>() / touts.len() as f64,
+        cold_hours_below_5c: cold_hours,
+        t_in_points: tin_points,
+        heating_windows: n_win,
+        status,
+        status_reasons: reasons,
+        learning: LearningState {
+            uncertainty_pct,
+            label,
+        },
+        daily,
+    })
+}
+
+/// A fitted model saved between runs (key=value text, like settings).
+/// Contains only fitted parameters and data summary — no meter readings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LearnedModel {
+    pub model: ThermalModel,
+    pub uncertainty_pct: f64,
+    pub label: String,
+    pub status: String,
+    pub ua_interval_5pct: (f64, f64),
+    pub span_days: f64,
+    pub rows_used: usize,
+    pub fuel_rmse_kwh_30m: f64,
+    pub source: String,
+}
+
+impl LearnedModel {
+    pub fn from_fit(report: &FitReport, source: &str) -> LearnedModel {
+        LearnedModel {
+            model: report.model,
+            uncertainty_pct: report.learning.uncertainty_pct,
+            label: report.learning.label.clone(),
+            status: report.status.clone(),
+            ua_interval_5pct: report.ua_interval_5pct,
+            span_days: report.span_days,
+            rows_used: report.rows_used,
+            fuel_rmse_kwh_30m: report.fuel_rmse_kwh_30m,
+            source: source.to_string(),
+        }
+    }
+
+    pub fn learning_state(&self) -> LearningState {
+        LearningState {
+            uncertainty_pct: self.uncertainty_pct,
+            label: self.label.clone(),
+        }
+    }
+
+    pub fn to_settings(&self) -> String {
+        format!(
+            "# BuildingManager learned house model — fitted parameters only, no meter readings.\n\
+             ua_w_per_k={:.1}\nc_mj_per_k={:.2}\nuncertainty_pct={:.1}\nstatus={}\n\
+             ua_interval_lo={:.0}\nua_interval_hi={:.0}\nspan_days={:.2}\nrows_used={}\n\
+             fuel_rmse_kwh_30m={:.3}\nsource={}\nlabel={}\n",
+            self.model.ua_w_per_k,
+            self.model.c_j_per_k / 1.0e6,
+            self.uncertainty_pct,
+            self.status,
+            self.ua_interval_5pct.0,
+            self.ua_interval_5pct.1,
+            self.span_days,
+            self.rows_used,
+            self.fuel_rmse_kwh_30m,
+            self.source,
+            self.label,
+        )
+    }
+
+    pub fn from_settings(text: &str) -> Option<LearnedModel> {
+        let get = |key: &str| -> Option<String> {
+            text.lines().find_map(|line| {
+                let (k, v) = line.split_once('=')?;
+                if k.trim() == key {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+        };
+        let num = |key: &str| get(key).and_then(|v| v.parse::<f64>().ok());
+        let ua = num("ua_w_per_k")?;
+        let c_mj = num("c_mj_per_k")?;
+        if !(30.0..=800.0).contains(&ua) || !(3.0..=300.0).contains(&c_mj) {
+            return None; // corrupt/implausible file: fall back to the prior
+        }
+        let uncertainty_pct = num("uncertainty_pct").unwrap_or(30.0).clamp(5.0, 40.0);
+        Some(LearnedModel {
+            model: ThermalModel {
+                ua_w_per_k: ua,
+                c_j_per_k: c_mj * 1.0e6,
+            },
+            uncertainty_pct,
+            label: get("label").unwrap_or_else(|| {
+                format!("learning — estimates ±{uncertainty_pct:.0}% (fitted model loaded)")
+            }),
+            status: get("status").unwrap_or_else(|| "preliminary".to_string()),
+            ua_interval_5pct: (
+                num("ua_interval_lo").unwrap_or(ua),
+                num("ua_interval_hi").unwrap_or(ua),
+            ),
+            span_days: num("span_days").unwrap_or(0.0),
+            rows_used: get("rows_used").and_then(|v| v.parse().ok()).unwrap_or(0),
+            fuel_rmse_kwh_30m: num("fuel_rmse_kwh_30m").unwrap_or(0.0),
+            source: get("source").unwrap_or_else(|| "imported meter CSV".to_string()),
+        })
+    }
+}
+
+/// Known truth behind `synthetic_meter_csv`, for tests and the demo label.
+pub const SYNTHETIC_METER_UA_W_PER_K: f64 = 210.0;
+pub const SYNTHETIC_METER_C_MJ_PER_K: f64 = 38.0;
+
+/// Synthetic half-hourly meter CSV in the Bright merged shape, from a
+/// known house (UA 210 W/K, C 38 MJ/K), cold weather, timer heating
+/// 07:00–09:00 + 16:00–22:30 at 20 °C, deterministic ±5% noise. Lets the
+/// whole learning loop be tried and tested with no Bright account and no
+/// private data. Clearly synthetic — never presented as a real house.
+pub fn synthetic_meter_csv(days: usize) -> String {
+    let (ua, c) = (
+        SYNTHETIC_METER_UA_W_PER_K,
+        SYNTHETIC_METER_C_MJ_PER_K * 1.0e6,
+    );
+    let eta = 0.90;
+    let start = days_from_civil(2026, 1, 5) * 1440;
+    let mut ta = 15.0f64;
+    let mut out = String::from("timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c\n");
+    for i in 0..days * 48 {
+        let epoch = start + i as i64 * 30;
+        let mins = epoch.rem_euclid(1440);
+        let tout = 2.5
+            + 2.5 * ((i as f64 / 48.0) * 2.0 * std::f64::consts::PI - 1.0).sin()
+            + 1.5 * (i as f64 / 173.0).sin();
+        let on = (7 * 60..9 * 60).contains(&mins) || (16 * 60..22 * 60 + 30).contains(&mins);
+        let mut gas = 0.0;
+        for _ in 0..2 {
+            let ph = if on {
+                let ff = 0.3 * ua * (20.0 - tout).max(0.0);
+                (ff + 2500.0 * (20.0 - ta)).clamp(0.0, 18_000.0)
+            } else {
+                0.0
+            };
+            gas += ph / eta * 900.0 / 3.6e6;
+            let gains = 0.9 * 0.03 * 2000.0;
+            ta += 900.0 * (ph + gains - ua * (ta - tout)) / c;
+        }
+        let noise = 1.0 + 0.05 * (i as f64 * 12.9898).sin();
+        out.push_str(&format!(
+            "{},{:.3},0.030,{:.2}\n",
+            format_epoch_minutes(epoch),
+            gas * noise,
+            tout
+        ));
+    }
+    out
 }
 
 // ------------------------------------------------------------------- tests
@@ -1557,5 +2595,127 @@ mod tests {
         assert!(s.contains("prior_ua_w_per_k="));
         assert!(p.review_lines().iter().any(|l| l.contains("advisory only")));
         assert!(p.estimated_annual_fuel_kwh() > 5_000.0);
+    }
+
+    #[test]
+    fn meter_csv_parse_bright_shape_and_honesty_counts() {
+        let csv = "\u{feff}timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c\n\
+                   2026-12-18T01:00:00+00:00,1.20,0.10,4.0\n\
+                   2026-12-18T00:00:00+00:00,,0.08,4.5\n\
+                   2026-12-18T01:00:00+00:00,1.30,0.11,4.0\n\
+                   2026-12-18T02:00:00+00:00,-1.0,0.10,3.0\n\
+                   not-a-time,1.0,0.10,3.0\n";
+        let imp = parse_meter_csv(csv).expect("parses");
+        assert_eq!(imp.total_rows, 5);
+        assert_eq!(imp.rows.len(), 2); // sorted, deduped, corrupt dropped
+        assert_eq!(imp.blank_fuel_rows, 1); // blank gas = not reported, not zero
+        assert_eq!(imp.duplicate_rows, 1);
+        assert_eq!(imp.skipped_rows, 2);
+        assert_eq!(imp.rows[0].gas_kwh, None);
+        assert_eq!(imp.rows[1].gas_kwh, Some(1.30)); // last duplicate wins
+                                                     // Aliases + naive timestamp; missing t_out warns instead of hiding.
+        let imp2 = parse_meter_csv("timestamp,gas_kwh,elec_kwh\n2026-12-18 00:30,0.5,0.1\n")
+            .expect("aliases parse");
+        assert_eq!(imp2.rows[0].gas_kwh, Some(0.5));
+        assert!(imp2.warnings.iter().any(|w| w.contains("t_out_c")));
+        assert!(parse_meter_csv("").is_err());
+        assert!(parse_meter_csv("a,b\n1,2\n").is_err());
+        assert_eq!(
+            parse_timestamp_minutes("2026-12-18T07:30:00+00:00"),
+            parse_timestamp_minutes("2026-12-18 07:30")
+        );
+        assert_eq!(
+            parse_timestamp_minutes("2026-12-18T08:30:00+01:00"),
+            parse_timestamp_minutes("2026-12-18T07:30:00Z")
+        );
+    }
+
+    #[test]
+    fn learning_fit_recovers_synthetic_house() {
+        let p = stone_house();
+        let imp = parse_meter_csv(&synthetic_meter_csv(21)).expect("synthetic parses");
+        assert_eq!(imp.rows.len(), 21 * 48);
+        let fit = fit_meter_data(&p, &imp).expect("fit succeeds");
+        // Known truth UA 210 W/K: recovered within 35%, and the honest
+        // 10% profile interval contains the truth (Python self-test rule).
+        assert!(
+            (fit.model.ua_w_per_k - SYNTHETIC_METER_UA_W_PER_K).abs() / SYNTHETIC_METER_UA_W_PER_K
+                < 0.35,
+            "UA {}",
+            fit.model.ua_w_per_k
+        );
+        assert!(
+            fit.ua_interval_10pct.0 <= SYNTHETIC_METER_UA_W_PER_K
+                && SYNTHETIC_METER_UA_W_PER_K <= fit.ua_interval_10pct.1,
+            "10% interval {:?}",
+            fit.ua_interval_10pct
+        );
+        assert!(fit.span_days > 20.0 && fit.cold_hours_below_5c >= 48.0);
+        assert!(
+            fit.fuel_rmse_kwh_30m < 0.6,
+            "RMSE {}",
+            fit.fuel_rmse_kwh_30m
+        );
+        // No indoor temperatures in a Bright export: preliminary, and the
+        // uncertainty must not claim more than the data earn.
+        assert_eq!(fit.status, "preliminary");
+        assert!(fit
+            .status_reasons
+            .iter()
+            .any(|r| r.contains("indoor-temperature")));
+        assert!(fit.learning.uncertainty_pct >= 12.0);
+        assert!(fit.learning.uncertainty_pct < 30.0);
+        assert_eq!(fit.daily.len(), 21);
+        assert!(fit
+            .report_lines()
+            .iter()
+            .any(|l| l.contains("Advisory only")));
+    }
+
+    #[test]
+    fn learning_short_data_stays_humble_and_tiny_data_refused() {
+        let p = stone_house();
+        let imp = parse_meter_csv(&synthetic_meter_csv(3)).unwrap();
+        let fit = fit_meter_data(&p, &imp).expect("3 days still fits, humbly");
+        assert_eq!(fit.status, "preliminary");
+        assert!(fit.learning.uncertainty_pct >= 25.0);
+        assert!(fit.learning.label.contains("still learning"));
+        assert!(fit.status_reasons.iter().any(|r| r.contains("only 3")));
+        let tiny = parse_meter_csv(
+            "timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c\n2026-12-18T00:00:00+00:00,1.0,0.1,4.0\n",
+        )
+        .unwrap();
+        let err = fit_meter_data(&p, &tiny).unwrap_err();
+        assert!(err.contains("only 1 usable"), "{err}");
+        // No outside temperatures: refused with the reason, not fitted blind.
+        let no_tout = parse_meter_csv(&synthetic_meter_csv(7).replace(",t_out_c", ",x")).unwrap();
+        assert!(fit_meter_data(&p, &no_tout).is_err());
+    }
+
+    #[test]
+    fn learned_model_feeds_advisory_and_roundtrips() {
+        let p = stone_house();
+        let imp = parse_meter_csv(&synthetic_meter_csv(21)).unwrap();
+        let fit = fit_meter_data(&p, &imp).unwrap();
+        let learned = LearnedModel::from_fit(&fit, "synthetic sample CSV");
+        let back = LearnedModel::from_settings(&learned.to_settings()).expect("roundtrip");
+        assert!((back.model.ua_w_per_k - learned.model.ua_w_per_k).abs() < 0.1);
+        assert_eq!(back.label, learned.label);
+        assert!(LearnedModel::from_settings("ua_w_per_k=99999\nc_mj_per_k=40\n").is_none());
+        // The fitted model visibly changes the 7-day advisory vs the prior,
+        // and carries its narrower, earned uncertainty.
+        let forecast = synthetic_forecast();
+        let prior = advisory_outlook(&p, &ThermalModel::from_profile(&p), &forecast);
+        let fitted =
+            advisory_outlook_with_learning(&p, &back.model, &forecast, &back.learning_state());
+        assert_eq!(prior.uncertainty_pct, 30.0);
+        assert!(fitted.uncertainty_pct < prior.uncertainty_pct);
+        assert!(fitted.uncertainty_label.contains("meter data"));
+        assert!(
+            (fitted.advisory_fuel_kwh - prior.advisory_fuel_kwh).abs() > 1.0,
+            "prior {:.0} vs fitted {:.0} kWh",
+            prior.advisory_fuel_kwh,
+            fitted.advisory_fuel_kwh
+        );
     }
 }

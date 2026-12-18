@@ -7,6 +7,11 @@
 //!                              live 7-day forecast + advisory predictions
 //!                              vs dumb-timer baseline (saved settings if
 //!                              present, else an example house)
+//!   buildingmanager --import-csv <file>
+//!                              import half-hourly meter CSV (Bright merged
+//!                              shape), fit UA/C, save the learned model
+//!   buildingmanager --sample-csv [file]
+//!                              write synthetic sample meter data to try it
 //!   buildingmanager --demo     advisory demo on synthetic weather, no setup
 //!
 //! Settings live in `buildingmanager-settings.txt` next to the binary's
@@ -26,9 +31,11 @@ fn main() {
             serve(port);
         }
         Some("--demo") => demo(),
+        Some("--import-csv") => import_csv_cli(args.get(2).map(|s| s.as_str())),
+        Some("--sample-csv") => sample_csv_cli(args.get(2).map(|s| s.as_str())),
         Some("--forecast") => forecast_cli(args.get(2).map(|s| s.as_str())),
         Some("--help") | Some("-h") => {
-            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --demo    advisory demo, synthetic weather");
+            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file>   import half-hourly meter CSV (Bright merged shape), fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --demo    advisory demo, synthetic weather");
         }
         _ => wizard_cli(),
     }
@@ -268,8 +275,25 @@ fn example_profile() -> HouseProfile {
 }
 
 fn print_outlook(profile: &HouseProfile, forecast: &Forecast) {
-    let model = ThermalModel::from_profile(profile);
-    let outlook = advisory_outlook(profile, &model, forecast);
+    let learned = load_learned();
+    print_outlook_with(profile, forecast, learned.as_ref());
+}
+
+fn print_outlook_with(profile: &HouseProfile, forecast: &Forecast, learned: Option<&LearnedModel>) {
+    let (model, learning) = match learned {
+        Some(l) => (l.model, l.learning_state()),
+        None => (
+            ThermalModel::from_profile(profile),
+            LearningState::prior_only(),
+        ),
+    };
+    if let Some(l) = learned {
+        println!(
+            "House model: fitted heat loss {:.0} W/K (interval {:.0}–{:.0}), {} — from {} ({:.0} days).",
+            l.model.ua_w_per_k, l.ua_interval_5pct.0, l.ua_interval_5pct.1, l.status, l.source, l.span_days
+        );
+    }
+    let outlook = advisory_outlook_with_learning(profile, &model, forecast, &learning);
     println!("Forecast source: {}", forecast.source);
     println!(
         "{:<12} {:>12} {:>14} {:>14} {:>18} {:>18}",
@@ -335,6 +359,130 @@ fn forecast_cli(postcode_arg: Option<&str>) {
     }
 }
 
+// ---------------------------------------------------------- learning loop
+
+fn learned_path() -> String {
+    if let Ok(p) = std::env::var("BUILDINGMANAGER_LEARNED") {
+        return p;
+    }
+    // Next to the settings file, so both live in the same place.
+    let settings = settings_path();
+    match settings.rfind('/') {
+        Some(i) => format!("{}/buildingmanager-learned.txt", &settings[..i]),
+        None => "buildingmanager-learned.txt".to_string(),
+    }
+}
+
+fn load_learned() -> Option<LearnedModel> {
+    std::fs::read_to_string(learned_path())
+        .ok()
+        .and_then(|text| LearnedModel::from_settings(&text))
+}
+
+fn save_learned(learned: &LearnedModel) -> Result<String, String> {
+    let path = learned_path();
+    std::fs::write(&path, learned.to_settings())
+        .map(|()| path.clone())
+        .map_err(|e| format!("could not save learned model to {path} ({e})"))
+}
+
+/// Import a half-hourly meter CSV (Bright merged shape), fit UA/C, save
+/// the learned model, and show the 7-day advisory it now feeds. The CSV
+/// itself is never copied or uploaded — it stays where the user put it,
+/// and only fitted parameters are saved.
+fn import_csv_cli(path: Option<&str>) {
+    let Some(path) = path else {
+        println!("Usage: buildingmanager --import-csv <path-to-bright-merged.csv>");
+        println!("Expected columns: timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c");
+        println!("No Bright export handy? buildingmanager --sample-csv sample.csv");
+        return;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("Could not read {path} ({e}).");
+            return;
+        }
+    };
+    let (profile, is_saved) = load_profile(None);
+    match import_and_fit(&profile, &text, path) {
+        Ok((import, report, learned)) => {
+            println!(
+                "Imported {path} for {} ({}).",
+                profile.postcode,
+                if is_saved {
+                    "your saved house"
+                } else {
+                    "example house — run the wizard to set up yours"
+                }
+            );
+            print_import_summary(&import);
+            for line in report.report_lines() {
+                println!("• {line}");
+            }
+            println!("\nDaily {}: actual vs model (kWh)", report.fuel_name);
+            for (date, actual, model) in &report.daily {
+                println!("  {date}: {actual:.2} vs {model:.2}");
+            }
+            match save_learned(&learned) {
+                Ok(saved) => println!(
+                    "\nLearned model saved to {saved} (fitted parameters only, no meter readings). \
+                     The forecast and dashboard now use it."
+                ),
+                Err(e) => println!("\n{e} — the fit above still applies to this run."),
+            }
+            println!("\nYour next 7 days with the fitted house (advisory only):");
+            match fetch_forecast(&profile.postcode) {
+                Ok((forecast, _)) => print_outlook_with(&profile, &forecast, Some(&learned)),
+                Err(e) => {
+                    println!("Live forecast unavailable: {e}. Synthetic weather meanwhile — not a real forecast.\n");
+                    print_outlook_with(&profile, &synthetic_forecast(), Some(&learned));
+                }
+            }
+        }
+        Err(e) => println!("Import failed: {e}"),
+    }
+}
+
+fn print_import_summary(import: &MeterImport) {
+    println!(
+        "Rows: {} in file, {} parsed, {} blank-fuel (not reported yet, not zero), {} duplicates merged, {} skipped as corrupt.",
+        import.total_rows,
+        import.rows.len(),
+        import.blank_fuel_rows,
+        import.duplicate_rows,
+        import.skipped_rows
+    );
+    for w in &import.warnings {
+        println!("Warning: {w}");
+    }
+}
+
+fn import_and_fit(
+    profile: &HouseProfile,
+    text: &str,
+    source: &str,
+) -> Result<(MeterImport, FitReport, LearnedModel), String> {
+    let import = parse_meter_csv(text)?;
+    let report = fit_meter_data(profile, &import)?;
+    let learned = LearnedModel::from_fit(&report, source);
+    Ok((import, report, learned))
+}
+
+fn sample_csv_cli(path: Option<&str>) {
+    let path = path.unwrap_or("buildingmanager-sample.csv");
+    match std::fs::write(path, synthetic_meter_csv(21)) {
+        Ok(()) => println!(
+            "Wrote synthetic sample meter data to {path}: 21 days, half-hourly, \
+             Bright merged shape, from a known house (heat loss {:.0} W/K, \
+             thermal mass {:.0} MJ/K). It is not a real house.\n\
+             Try the learning loop: buildingmanager --import-csv {path}",
+            SYNTHETIC_METER_UA_W_PER_K, SYNTHETIC_METER_C_MJ_PER_K
+        ),
+        Err(e) => println!("Could not write {path} ({e})."),
+    }
+}
+
 // ------------------------------------------------------------------- demo
 
 fn demo() {
@@ -386,6 +534,7 @@ fn page() -> String {
     // One responsive page: desktop browser and both phones (iOS + Android
     // install it to the home screen as a PWA). Wizard steps come from
     // bm-core so every shell asks the same questions in the same order.
+    let learning = learning_card_html();
     let steps: String = WizardStep::all()
         .iter()
         .map(|s| format!("<li><strong>{}</strong><br>{}</li>", s.title(), s.help()))
@@ -414,7 +563,7 @@ li{{margin:.6rem 0}}small{{color:#b9cdd6}}</style></head><body><main>
 <label>Comfort temperature °C</label><input name="comfort" type="number" step="0.5" value="20.5">
 <p><button>Estimate my house</button></p></form>
 <small>On your phone: Share → Add to Home Screen (iPhone) or ⋮ → Install app (Android).</small></div>
-<div class="card"><h2>How setup works</h2><ol>{steps}</ol></div>
+{learning}<div class="card"><h2>How setup works</h2><ol>{steps}</ol></div>
 <script>if('serviceWorker' in navigator){{navigator.serviceWorker.register('/sw.js')}}</script>
 </main></body></html>"##
     )
@@ -510,7 +659,54 @@ fn estimate_page(query: &str) -> String {
             format!("Live forecast unavailable ({e}) — showing synthetic weather, not a real forecast."),
         ),
     };
-    let outlook = advisory_outlook(&profile, &ThermalModel::from_profile(&profile), &forecast);
+    let learned = load_learned();
+    let card = outlook_card_html(&profile, &forecast, &weather_note, learned.as_ref());
+    let lines: String = profile
+        .review_lines()
+        .iter()
+        .map(|l| format!("<li>{}</li>", esc(l)))
+        .collect();
+    let heading = if learned.is_some() {
+        "Your house, fitted from meter data"
+    } else {
+        "Your house, first estimate"
+    };
+    format!(
+        "<!doctype html><html lang=en-GB><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Your house — BuildingManager</title><style>{PAGE_STYLE}</style></head><body><main><h1>{heading}</h1><ul>{lines}</ul>{card}<p>Learning: import half-hourly meter data on the dashboard to measure the real figures; 1–2 weeks of data earns a narrower uncertainty.</p><p><a href='/'>Back</a></p></main></body></html>"
+    )
+}
+
+/// The 7-day advisory card, shared by the estimate page and the import
+/// result page so imported data visibly feeds the same predictions.
+fn outlook_card_html(
+    profile: &HouseProfile,
+    forecast: &Forecast,
+    weather_note: &str,
+    learned: Option<&LearnedModel>,
+) -> String {
+    let (model, learning) = match learned {
+        Some(l) => (l.model, l.learning_state()),
+        None => (
+            ThermalModel::from_profile(profile),
+            LearningState::prior_only(),
+        ),
+    };
+    let outlook = advisory_outlook_with_learning(profile, &model, forecast, &learning);
+    let model_line = match learned {
+        Some(l) => format!(
+            "House model: <strong>fitted</strong> heat loss {:.0} W/K (interval {:.0}–{:.0} W/K), {} — from {} ({:.0} days of meter data).",
+            l.model.ua_w_per_k,
+            l.ua_interval_5pct.0,
+            l.ua_interval_5pct.1,
+            esc(&l.status),
+            esc(&l.source),
+            l.span_days
+        ),
+        None => format!(
+            "House model: first estimate from setup (heat loss {:.0} W/K) — import meter data below to measure the real figure.",
+            model.ua_w_per_k
+        ),
+    };
     let rows: String = outlook
         .days
         .iter()
@@ -535,16 +731,10 @@ fn estimate_page(query: &str) -> String {
         .chain(outlook.assumptions.iter())
         .map(|n| format!("<li>{}</li>", esc(n)))
         .collect();
-    let lines: String = profile
-        .review_lines()
-        .iter()
-        .map(|l| format!("<li>{}</li>", esc(l)))
-        .collect();
     format!(
-        "<!doctype html><html lang=en-GB><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Your house — BuildingManager</title><style>body{{font-family:system-ui,sans-serif;margin:0;background:#10222e;color:#eef4f6}}main{{max-width:48rem;margin:auto;padding:1.2rem}}a{{color:#e8a33d}}li{{margin:.6rem 0}}.card{{background:#18303f;border-radius:1rem;padding:1rem;margin:1rem 0;overflow-x:auto}}table{{border-collapse:collapse;width:100%;font-size:.92rem}}th,td{{text-align:left;padding:.45rem .5rem;border-bottom:1px solid #2a4757}}small{{color:#b9cdd6}}</style></head><body><main><h1>Your house, first estimate</h1><ul>{lines}</ul><div class=card><h2>Next 7 days — advisory predictions</h2><p>{}</p><p><small>Source: {}. {}</small></p><table><tr><th>Date</th><th>Outside</th><th>Heat from (morning)</th><th>Heat from (evening)</th><th>Indoors 07:00 advisory/timer</th><th>Indoors 16:00 advisory/timer</th></tr>{rows}</table><p>{}-day fuel estimate: advisory {:.0} kWh (£{:.2}) vs dumb timer {:.0} kWh (£{:.2}) — {:+.1}% vs timer.</p><p>Uncertainty: {}.</p><ul>{notes}</ul></div><p>Next: 1–2 weeks of advisory learning to measure the real figures.</p><p><a href='/'>Back</a></p></main></body></html>",
-        esc(&weather_note),
+        "<div class=card><h2>Next 7 days — advisory predictions</h2><p>{model_line}</p><p>{}</p><p><small>Source: {}. Advisory only — suggested start times, nothing is switched automatically.</small></p><table><tr><th>Date</th><th>Outside</th><th>Heat from (morning)</th><th>Heat from (evening)</th><th>Indoors 07:00 advisory/timer</th><th>Indoors 16:00 advisory/timer</th></tr>{rows}</table><p>{}-day fuel estimate: advisory {:.0} kWh (£{:.2}) vs dumb timer {:.0} kWh (£{:.2}) — {:+.1}% vs timer.</p><p>Uncertainty: {}.</p><ul>{notes}</ul></div>",
+        esc(weather_note),
         esc(&forecast.source),
-        "Advisory only — suggested start times, nothing is switched automatically.",
         outlook.days.len(),
         outlook.advisory_fuel_kwh,
         outlook.advisory_cost_gbp,
@@ -555,28 +745,212 @@ fn estimate_page(query: &str) -> String {
     )
 }
 
+/// Dashboard learning card: current fitted state (or honest absence of
+/// one) plus the CSV import form. The file is read in the browser into
+/// the textarea and posted to this local server only — meter data never
+/// leaves the house.
+fn learning_card_html() -> String {
+    let state = match load_learned() {
+        Some(l) => format!(
+            "<p><strong>Learned house model:</strong> heat loss {:.0} W/K (interval {:.0}–{:.0}), {}.</p><p>{}</p><p><small>From {} — {:.0} days, {} half-hours. Import newer data to refit.</small></p>",
+            l.model.ua_w_per_k,
+            l.ua_interval_5pct.0,
+            l.ua_interval_5pct.1,
+            esc(&l.status),
+            esc(&l.label),
+            esc(&l.source),
+            l.span_days,
+            l.rows_used
+        ),
+        None => "<p><strong>Not measured yet.</strong> Predictions use the first estimate from setup (±30%). Import half-hourly smart-meter data and the house starts learning itself.</p>".to_string(),
+    };
+    format!(
+        r##"<div class="card"><h2>Learning — import smart-meter data</h2>{state}
+<form method="post" action="/import">
+<label>Half-hourly CSV file (Bright merged shape: timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c)</label>
+<input type="file" accept=".csv,text/csv" onchange="var f=this.files[0];if(f){{f.text().then(t=>document.getElementById('csv').value=t)}}">
+<label>…or paste the CSV here</label>
+<textarea id="csv" name="csv" rows="6" style="width:100%;padding:.6rem;border-radius:.5rem;border:0" placeholder="timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c"></textarea>
+<p><button>Import and fit my house</button></p></form>
+<small>Blank gas means “not reported yet”, not zero. Fitting is advisory only — nothing controls your heating. Your CSV stays on this device; only fitted parameters are saved. No export handy? Run <code>buildingmanager --sample-csv</code> for synthetic sample data.</small></div>"##
+    )
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    (Some(h), Some(l)) => {
+                        out.push(h * 16 + l);
+                        i += 2;
+                    }
+                    _ => out.push(bytes[i]),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn form_field<'a>(body: &'a str, key: &str) -> Option<String> {
+    body.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == key {
+            Some(url_decode(v))
+        } else {
+            None
+        }
+    })
+}
+
+const PAGE_STYLE: &str = "body{font-family:system-ui,sans-serif;margin:0;background:#10222e;color:#eef4f6}main{max-width:48rem;margin:auto;padding:1.2rem}a{color:#e8a33d}li{margin:.6rem 0}.card{background:#18303f;border-radius:1rem;padding:1rem;margin:1rem 0;overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:.92rem}th,td{text-align:left;padding:.45rem .5rem;border-bottom:1px solid #2a4757}small{color:#b9cdd6}";
+
+/// POST /import: fit the pasted CSV, save the learned model, and show
+/// the fit plus the 7-day advisory it now feeds.
+fn import_page(body: &str) -> String {
+    let (profile, is_saved) = load_profile(None);
+    let csv = form_field(body, "csv").unwrap_or_default();
+    if csv.trim().is_empty() {
+        return format!(
+            "<!doctype html><html lang=en-GB><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Import — BuildingManager</title><style>{PAGE_STYLE}</style></head><body><main><h1>No CSV received</h1><p>Choose a file or paste the CSV, then try again.</p><p><a href='/'>Back</a></p></main></body></html>"
+        );
+    }
+    match import_and_fit(&profile, &csv, "dashboard CSV import") {
+        Ok((import, report, learned)) => {
+            let saved_note = match save_learned(&learned) {
+                Ok(path) => format!(
+                    "Learned model saved to {} (fitted parameters only, no meter readings). The dashboard and forecast now use it.",
+                    esc(&path)
+                ),
+                Err(e) => esc(&e),
+            };
+            let lines: String = report
+                .report_lines()
+                .iter()
+                .map(|l| format!("<li>{}</li>", esc(l)))
+                .collect();
+            let daily_rows: String = report
+                .daily
+                .iter()
+                .map(|(date, actual, model)| {
+                    format!("<tr><td>{}</td><td>{actual:.2}</td><td>{model:.2}</td></tr>", esc(date))
+                })
+                .collect();
+            let (forecast, weather_note) = match fetch_forecast(&profile.postcode) {
+                Ok((forecast, (lat, lon))) => (
+                    forecast,
+                    format!(
+                        "Weather location {lat:.3}, {lon:.3} — only coordinates were sent to the weather service."
+                    ),
+                ),
+                Err(e) => (
+                    synthetic_forecast(),
+                    format!(
+                        "Live forecast unavailable ({e}) — showing synthetic weather, not a real forecast."
+                    ),
+                ),
+            };
+            let card = outlook_card_html(&profile, &forecast, &weather_note, Some(&learned));
+            format!(
+                "<!doctype html><html lang=en-GB><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Your house is learning — BuildingManager</title><style>{PAGE_STYLE}</style></head><body><main><h1>Your house is learning</h1><p>Fitted for {} ({}). Rows: {} in file, {} parsed, {} blank-fuel (not reported yet), {} duplicates merged, {} skipped.</p><ul>{lines}</ul><p>{saved_note}</p><div class=card><h2>Daily {} — actual vs model (kWh)</h2><table><tr><th>Date</th><th>Actual</th><th>Model</th></tr>{daily_rows}</table></div>{card}<p><a href='/'>Back to dashboard</a></p></main></body></html>",
+                profile.postcode,
+                if is_saved { "your saved house" } else { "example house — run the wizard to set up yours" },
+                import.total_rows,
+                import.rows.len(),
+                import.blank_fuel_rows,
+                import.duplicate_rows,
+                import.skipped_rows,
+                esc(&report.fuel_name),
+            )
+        }
+        Err(e) => format!(
+            "<!doctype html><html lang=en-GB><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Import failed — BuildingManager</title><style>{PAGE_STYLE}</style></head><body><main><h1>Import failed</h1><p>{}</p><p>Expected the Bright merged shape: <code>timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c</code> — one row per half hour, blank gas for “not reported yet”. Nothing was saved; the previous house model still applies.</p><p><a href='/'>Back</a></p></main></body></html>",
+            esc(&e)
+        ),
+    }
+}
+
 fn serve(port: u16) {
     let listener = TcpListener::bind(("0.0.0.0", port)).expect("bind");
     println!("BuildingManager web UI: http://127.0.0.1:{port}");
     println!("On your phone (same Wi-Fi): http://<this-computer's-address>:{port} then Add to Home Screen / Install app.");
     for stream in listener.incoming() {
         let Ok(mut s) = stream else { continue };
-        let mut buf = [0u8; 4096];
-        let n = s.read(&mut buf).unwrap_or(0);
-        let req = String::from_utf8_lossy(&buf[..n]).to_string();
-        let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-        let (ctype, body) = if path == "/manifest.json" {
+        // Read headers, then the body per Content-Length (CSV import
+        // posts can be a few hundred KB; cap at 4 MB).
+        let mut raw: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 16384];
+        let header_end = loop {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break None,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos + 4);
+                    }
+                    if raw.len() > 65536 {
+                        break None;
+                    }
+                }
+            }
+        };
+        let Some(header_end) = header_end else {
+            continue;
+        };
+        let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let content_length: usize = headers
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    v.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+            .min(4 * 1024 * 1024);
+        while raw.len() < header_end + content_length {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+            }
+        }
+        let body =
+            String::from_utf8_lossy(&raw[header_end..(header_end + content_length).min(raw.len())])
+                .to_string();
+        let mut parts = headers.split_whitespace();
+        let method = parts.next().unwrap_or("GET").to_string();
+        let path = parts.next().unwrap_or("/").to_string();
+        let (ctype, resp_body) = if path == "/manifest.json" {
             ("application/json", MANIFEST.to_string())
         } else if path == "/sw.js" {
             ("text/javascript", SERVICE_WORKER.to_string())
+        } else if method == "POST" && path == "/import" {
+            ("text/html; charset=utf-8", import_page(&body))
         } else if let Some(q) = path.strip_prefix("/estimate?") {
             ("text/html; charset=utf-8", estimate_page(q))
         } else {
             ("text/html; charset=utf-8", page())
         };
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
+            "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+            resp_body.len()
         );
         s.write_all(resp.as_bytes()).ok();
     }

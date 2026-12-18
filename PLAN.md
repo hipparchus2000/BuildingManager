@@ -28,10 +28,15 @@ crates/bm-core/      pure Rust, zero dependencies
   weather            postcodes.io + Open-Meteo URL builders / parsers,
                      forecast + daily summaries, synthetic fallback
   advisory           7-day predictions vs dumb-timer baseline,
-                     uncertainty labelling (prior-only until slice 3)
+                     uncertainty labelling (prior-only until fitted)
+  learning           half-hourly meter CSV import (Bright merged shape),
+                     UA/C grid fit + setpoint descent, profile interval,
+                     preliminary/fitted status, learned-model persistence
 crates/bm-desktop/   Windows/Mac/Linux binary
   CLI wizard         terminal onboarding, saves settings, first-week outlook
   --forecast         live postcode → forecast + advisory table
+  --import-csv       meter CSV → UA/C fit → learned model feeds advisory
+  --sample-csv       synthetic known-truth meter data (no account needed)
   local web UI       serves the wizard + dashboard on the home LAN;
                      the phone browser is the first phone client
 apps/mobile/         iOS + Android (see its README)
@@ -116,8 +121,21 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
       uncertainty ("still learning — estimates ±30%", prior-only until
       slice 3 measures the house). Settings now record the full profile
       and load back (slice-1 settings files still load).
-- [ ] Slice 3: learning loop — import half-hourly meter CSV / Bright,
-      room-temp logging, UA/C refit with uncertainty, "knows your house" %.
+- [x] **Slice 3 (18 Dec 2026):** learning loop — half-hourly meter CSV
+      import in the Bright/Glowmarkt merged shape (dashboard file/paste
+      card + `--import-csv`; blank gas = not reported, duplicates/corrupt
+      rows counted, never hidden), UA/C fit by grid search + per-window
+      setpoint descent ported from the Python prototype, 5%/10% profile
+      intervals (never finer than grid resolution), preliminary/fitted
+      status with reasons, uncertainty narrowing from ±30% only as data
+      earn it, learned model persisted locally (parameters only) and
+      feeding the 7-day advisory in dashboard + `--forecast`.
+      `--sample-csv` synthetic known-truth fixture (UA 210 W/K recovered
+      as 220, interval 200–245, RMSE 0.14 kWh/30 min); 17 core tests.
+      No Bright credentials used — CSV only. Still to come in learning:
+      Bright/Glowmarkt API fetch + Open-Meteo archive merge (so raw
+      exports without `t_out_c` work), room-temp logging (what earns
+      "fitted" / "knows your house").
 - [ ] Slice 4: native phone shells (Tauri Mobile iOS + Android) over the
       same core; push notifications ("house cold, dog home").
 - [ ] Slice 5: thermostat integrations (read-only first), opt-in control,

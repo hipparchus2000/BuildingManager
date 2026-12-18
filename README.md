@@ -15,11 +15,24 @@ postcode → postcodes.io → Open-Meteo 7-day forecast in the dashboard and
 predictions (heat-start times, predicted indoor temperatures, fuel/cost
 estimates) against a dumb-timer baseline, uncertainty labelled
 ("still learning — estimates ±30%"). Advisory only; nothing is switched.
+Slice 3 (18 Dec 2026): the learning loop — import half-hourly smart-meter
+CSV in the Bright/Glowmarkt merged shape
+(`timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c`, blank gas = not
+reported yet, never zero) via the dashboard import card or
+`cargo run -p bm-desktop -- --import-csv <file>`; UA/C are fitted by grid
+search + per-heating-window setpoint descent (ported from the retired
+Python prototype) with a profile interval and honest status
+("preliminary" until ≥14 days, ≥48 cold hours, a narrow interval and an
+indoor-temperature series earn "fitted"). The fitted model is saved
+locally (parameters only, no meter readings) and feeds the 7-day advisory
+in the dashboard and `--forecast`, with uncertainty narrowing from ±30%
+only as the data earn it. No Bright account is used yet — CSV import
+only; `--sample-csv` writes synthetic known-truth data to try it.
 
 ## Contents
 - `PLAN.md` — product plan and roadmap
-- `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal model + UA/C fit, safety controller, weather
-- `crates/bm-desktop/` — desktop binary: CLI wizard, `--serve` web UI/PWA, `--demo`
+- `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal model + UA/C fit, meter-CSV learning loop, safety controller, weather, advisory
+- `crates/bm-desktop/` — desktop binary: CLI wizard, `--serve` web UI/PWA, `--forecast`, `--import-csv`/`--sample-csv`, `--demo`
 - `apps/mobile/` — iOS + Android plan (PWA now, native shells later)
 - `scenarios/` — example presence/heating scenarios (JSON, for the Rust simulator)
 

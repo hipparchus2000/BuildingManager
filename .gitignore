@@ -6,3 +6,4 @@ data/
 .env
 target/
 buildingmanager-settings.txt
+buildingmanager-learned.txt
