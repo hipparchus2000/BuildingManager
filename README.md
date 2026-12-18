@@ -9,7 +9,12 @@ onboarding wizard (postcode sets the weather), advisory learning first.
 See [PLAN.md](PLAN.md). Slice 1 is in: shared zero-dependency Rust core
 (`crates/bm-core`), desktop wizard + local web UI / installable phone PWA
 (`crates/bm-desktop`, `cargo run -p bm-desktop -- --serve`), phone plan in
-`apps/mobile/`.
+`apps/mobile/`. Slice 2 (18 Dec 2026): live weather end to end —
+postcode → postcodes.io → Open-Meteo 7-day forecast in the dashboard and
+`cargo run -p bm-desktop -- --forecast [postcode]`, with 7-day advisory
+predictions (heat-start times, predicted indoor temperatures, fuel/cost
+estimates) against a dumb-timer baseline, uncertainty labelled
+("still learning — estimates ±30%"). Advisory only; nothing is switched.
 
 ## Contents
 - `PLAN.md` — product plan and roadmap

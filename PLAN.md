@@ -25,9 +25,13 @@ crates/bm-core/      pure Rust, zero dependencies
   wizard             onboarding step machine (same steps every shell)
   thermal            single-zone model + UA/C least-squares identification
   controller         deterministic, clamped 12–22 °C, anti-short-cycle
-  weather            postcodes.io + Open-Meteo URL builders / parsers
+  weather            postcodes.io + Open-Meteo URL builders / parsers,
+                     forecast + daily summaries, synthetic fallback
+  advisory           7-day predictions vs dumb-timer baseline,
+                     uncertainty labelling (prior-only until slice 3)
 crates/bm-desktop/   Windows/Mac/Linux binary
-  CLI wizard         terminal onboarding, saves settings
+  CLI wizard         terminal onboarding, saves settings, first-week outlook
+  --forecast         live postcode → forecast + advisory table
   local web UI       serves the wizard + dashboard on the home LAN;
                      the phone browser is the first phone client
 apps/mobile/         iOS + Android (see its README)
@@ -102,8 +106,16 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
       wizard machine, thermal model + UA/C fit, safety controller, weather
       URLs/parsers) with tests; `bm-desktop` CLI wizard + LAN web UI/PWA
       (iOS + Android installable); settings saved locally.
-- [ ] Slice 2: live weather fetch wired end-to-end (postcode → forecast in
-      dashboard), 7-day advisory predictions vs dumb-timer baseline.
+- [x] **Slice 2 (18 Dec 2026):** live weather fetch wired end-to-end
+      (postcode → postcodes.io coordinates → Open-Meteo 7-day forecast in
+      dashboard + `--forecast` CLI; network in desktop shell via system
+      curl, parsing pure in `bm-core`; synthetic fallback labelled, never
+      passed off as live), 7-day advisory predictions (advised heat-start
+      times, predicted indoor temp at 07:00/16:00, fuel/cost estimate)
+      vs dumb-timer baseline (06:00–09:00, 15:30–22:30), honest
+      uncertainty ("still learning — estimates ±30%", prior-only until
+      slice 3 measures the house). Settings now record the full profile
+      and load back (slice-1 settings files still load).
 - [ ] Slice 3: learning loop — import half-hourly meter CSV / Bright,
       room-temp logging, UA/C refit with uncertainty, "knows your house" %.
 - [ ] Slice 4: native phone shells (Tauri Mobile iOS + Android) over the

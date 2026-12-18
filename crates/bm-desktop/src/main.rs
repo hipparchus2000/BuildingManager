@@ -3,6 +3,10 @@
 //!   buildingmanager            onboarding wizard in the terminal
 //!   buildingmanager --serve    wizard + dashboard web UI on the home LAN;
 //!                              phones (iOS + Android) install it as a PWA
+//!   buildingmanager --forecast [postcode]
+//!                              live 7-day forecast + advisory predictions
+//!                              vs dumb-timer baseline (saved settings if
+//!                              present, else an example house)
 //!   buildingmanager --demo     advisory demo on synthetic weather, no setup
 //!
 //! Settings live in `buildingmanager-settings.txt` next to the binary's
@@ -22,8 +26,9 @@ fn main() {
             serve(port);
         }
         Some("--demo") => demo(),
+        Some("--forecast") => forecast_cli(args.get(2).map(|s| s.as_str())),
         Some("--help") | Some("-h") => {
-            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --demo    advisory demo, synthetic weather");
+            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --demo    advisory demo, synthetic weather");
         }
         _ => wizard_cli(),
     }
@@ -130,7 +135,9 @@ fn wizard_cli() {
         ],
         0,
     );
-    let comfort_c: f64 = ask("Comfort temperature °C", "20.5").parse().unwrap_or(20.5);
+    let comfort_c: f64 = ask("Comfort temperature °C", "20.5")
+        .parse()
+        .unwrap_or(20.5);
     let night_setback_c: f64 = ask("Night temperature °C", "16").parse().unwrap_or(16.0);
     let pet_home_alone = ask("Pet home alone in the day? y/n", "n").starts_with(['y', 'Y']);
     let default_tariff = match heating {
@@ -171,6 +178,14 @@ fn wizard_cli() {
         Ok(()) => println!("\nSaved to {path}. Run with --serve for the dashboard and phone app."),
         Err(e) => println!("\nCould not save settings ({e})."),
     }
+    println!("\nYour first week (advisory only):");
+    match fetch_forecast(&profile.postcode) {
+        Ok((forecast, _)) => print_outlook(&profile, &forecast),
+        Err(e) => {
+            println!("Live forecast unavailable: {e}. Synthetic weather meanwhile — not a real forecast.\n");
+            print_outlook(&profile, &synthetic_forecast());
+        }
+    }
 }
 
 fn settings_path() -> String {
@@ -178,21 +193,62 @@ fn settings_path() -> String {
         .unwrap_or_else(|_| "buildingmanager-settings.txt".to_string())
 }
 
-/// Postcode → coordinates via postcodes.io, using the system curl (bundled
-/// on Windows 10+, macOS and Linux) so the binary needs no TLS library.
-/// None when offline — the wizard carries on and retries later.
-fn lookup_lat_lon(pc: &Postcode) -> Option<(f64, f64)> {
+/// Fetch a URL with the system curl (bundled on Windows 10+, macOS and
+/// Linux) so the binary needs no TLS library and bm-core stays
+/// zero-dependency: network lives in this shell, parsing in the core.
+/// Err is a plain-English reason for the UI; never fake data on failure.
+fn curl_get(url: &str) -> Result<String, String> {
     let out = Command::new("curl")
-        .args(["-s", "--max-time", "8", &postcode_lookup_url(pc)])
+        .args(["-s", "--max-time", "10", url])
         .output()
-        .ok()?;
-    parse_postcodes_io_lat_lon(&String::from_utf8_lossy(&out.stdout))
+        .map_err(|e| format!("could not run curl ({e})"))?;
+    let body = String::from_utf8_lossy(&out.stdout).to_string();
+    if body.trim().is_empty() {
+        Err("no response (offline?)".to_string())
+    } else {
+        Ok(body)
+    }
 }
 
-// ------------------------------------------------------------------- demo
+/// Postcode → coordinates via postcodes.io. None when offline — the
+/// wizard carries on and retries later.
+fn lookup_lat_lon(pc: &Postcode) -> Option<(f64, f64)> {
+    parse_postcodes_io_lat_lon(&curl_get(&postcode_lookup_url(pc)).ok()?)
+}
 
-fn demo() {
-    let profile = HouseProfile {
+/// Postcode → live 7-day forecast, end to end: postcodes.io for
+/// coordinates (only coordinates go to the weather service), then
+/// Open-Meteo hourly forecast parsed by bm-core.
+fn fetch_forecast(pc: &Postcode) -> Result<(Forecast, (f64, f64)), String> {
+    let (lat, lon) = lookup_lat_lon(pc).ok_or_else(|| {
+        format!("postcode lookup failed for {pc} (offline, or postcode not found)")
+    })?;
+    let body = curl_get(&open_meteo_forecast_url(lat, lon))
+        .map_err(|e| format!("weather fetch failed: {e}"))?;
+    let forecast = parse_open_meteo_forecast(&body)
+        .ok_or_else(|| "weather service returned data we could not read".to_string())?;
+    Ok((forecast, (lat, lon)))
+}
+
+/// Saved profile if settings exist, else a clearly-labelled example house.
+fn load_profile(postcode_override: Option<&str>) -> (HouseProfile, bool) {
+    let saved = std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|text| HouseProfile::from_settings(&text));
+    let (mut profile, is_saved) = match saved {
+        Some(p) => (p, true),
+        None => (example_profile(), false),
+    };
+    if let Some(raw) = postcode_override {
+        if let Ok(pc) = Postcode::parse(raw) {
+            profile.postcode = pc;
+        }
+    }
+    (profile, is_saved)
+}
+
+fn example_profile() -> HouseProfile {
+    HouseProfile {
         postcode: Postcode::parse("SY23 1AA").unwrap(),
         house_type: HouseType::Detached,
         age: AgeBand::Pre1930,
@@ -208,9 +264,86 @@ fn demo() {
         pet_home_alone: true,
         tariff_p_per_kwh: 6.5,
         standing_charge_p_per_day: 30.0,
-    };
+    }
+}
+
+fn print_outlook(profile: &HouseProfile, forecast: &Forecast) {
+    let model = ThermalModel::from_profile(profile);
+    let outlook = advisory_outlook(profile, &model, forecast);
+    println!("Forecast source: {}", forecast.source);
+    println!(
+        "{:<12} {:>12} {:>14} {:>14} {:>18} {:>18}",
+        "date", "outside °C", "heat from", "heat from", "indoors 07:00", "indoors 16:00"
+    );
+    println!(
+        "{:<12} {:>12} {:>14} {:>14} {:>18} {:>18}",
+        "", "min–max", "(morning)", "(evening)", "advisory/timer", "advisory/timer"
+    );
+    for d in &outlook.days {
+        println!(
+            "{:<12} {:>5.1}–{:<6.1} {:>14} {:>14} {:>8.1}/{:<8.1} {:>8.1}/{:<8.1}",
+            d.date,
+            d.outside_min_c,
+            d.outside_max_c,
+            d.morning_start.as_deref().unwrap_or("no pre-heat"),
+            d.evening_start.as_deref().unwrap_or("no pre-heat"),
+            d.indoor_at_wake_c,
+            d.dumb_indoor_at_wake_c,
+            d.indoor_at_home_c,
+            d.dumb_indoor_at_home_c,
+        );
+    }
+    println!(
+        "\n{}-day fuel estimate: advisory {:.0} kWh (£{:.2}) vs dumb timer {:.0} kWh (£{:.2}) — {:+.1}% vs timer.",
+        outlook.days.len(),
+        outlook.advisory_fuel_kwh,
+        outlook.advisory_cost_gbp,
+        outlook.dumb_fuel_kwh,
+        outlook.dumb_cost_gbp,
+        -outlook.saving_pct,
+    );
+    println!("Uncertainty: {}.", outlook.uncertainty_label);
+    for note in &outlook.notes {
+        println!("Note: {note}");
+    }
+    for assumption in &outlook.assumptions {
+        println!("• {assumption}");
+    }
+}
+
+fn forecast_cli(postcode_arg: Option<&str>) {
+    let (profile, is_saved) = load_profile(postcode_arg);
+    println!(
+        "BuildingManager forecast for {} ({}, advisory only)",
+        profile.postcode,
+        if is_saved {
+            "your saved house"
+        } else {
+            "example house — run the wizard to set up yours"
+        }
+    );
+    match fetch_forecast(&profile.postcode) {
+        Ok((forecast, (lat, lon))) => {
+            println!("Weather location {lat:.3}, {lon:.3} (coordinates only sent to Open-Meteo).");
+            print_outlook(&profile, &forecast);
+        }
+        Err(e) => {
+            println!("Live forecast unavailable: {e}.");
+            println!("Showing synthetic weather instead — this is not a real forecast.\n");
+            print_outlook(&profile, &synthetic_forecast());
+        }
+    }
+}
+
+// ------------------------------------------------------------------- demo
+
+fn demo() {
+    let profile = example_profile();
     let model = ThermalModel::from_profile(&profile);
-    println!("Demo (synthetic weather, advisory only) — {}", profile.postcode);
+    println!(
+        "Demo (synthetic weather, advisory only) — {}",
+        profile.postcode
+    );
     for line in profile.review_lines() {
         println!("• {line}");
     }
@@ -224,14 +357,23 @@ fn demo() {
     println!(
         "\nOut all day (dog home), outside {t_out:.1} °C, wind {wind:.0} mph: house drifts to {t_in:.1} °C by 17:00 with heating off."
     );
-    match model.preheat_hours(t_in, profile.comfort_c, t_out, 12_000.0) {
+    match model.preheat_hours(
+        t_in,
+        profile.comfort_c,
+        t_out,
+        profile.heating.typical_output_watts(),
+    ) {
         Some(h) => println!(
             "Advisory: start heating {:.0} minutes before home to be back at {:.1} °C.",
             h * 60.0,
             profile.comfort_c
         ),
-        None => println!("Advisory: boiler cannot reach comfort from there — shallower setback advised."),
+        None => println!(
+            "Advisory: boiler cannot reach comfort from there — shallower setback advised."
+        ),
     }
+    println!("\n7-day advisory outlook vs dumb timer (synthetic weather):");
+    print_outlook(&profile, &synthetic_forecast());
 }
 
 // -------------------------------------------------------------- web / PWA
@@ -278,6 +420,12 @@ li{{margin:.6rem 0}}small{{color:#b9cdd6}}</style></head><body><main>
     )
 }
 
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn param<'a>(query: &'a str, key: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
@@ -316,15 +464,23 @@ fn estimate_page(query: &str) -> String {
         Some("electric") => Heating::DirectElectric,
         _ => Heating::GasBoiler,
     };
-    let bedrooms: u8 = param(query, "bedrooms").and_then(|s| s.parse().ok()).unwrap_or(3);
-    let comfort_c: f64 = param(query, "comfort").and_then(|s| s.parse().ok()).unwrap_or(20.5);
+    let bedrooms: u8 = param(query, "bedrooms")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3);
+    let comfort_c: f64 = param(query, "comfort")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20.5);
     let profile = HouseProfile {
         postcode: postcode.clone(),
         house_type,
         age,
         bedrooms,
         floor_area_m2: HouseProfile::estimate_floor_area(bedrooms, house_type),
-        walls: if age == AgeBand::Pre1930 { Walls::SolidUninsulated } else { Walls::CavityUnfilled },
+        walls: if age == AgeBand::Pre1930 {
+            Walls::SolidUninsulated
+        } else {
+            Walls::CavityUnfilled
+        },
         loft_insulated: true,
         double_glazed: true,
         heating,
@@ -332,23 +488,70 @@ fn estimate_page(query: &str) -> String {
         night_setback_c: 16.0,
         away_c: 13.0,
         pet_home_alone: false,
-        tariff_p_per_kwh: if heating == Heating::GasBoiler { 6.5 } else { 25.0 },
+        tariff_p_per_kwh: if heating == Heating::GasBoiler {
+            6.5
+        } else {
+            25.0
+        },
         standing_charge_p_per_day: 30.0,
     };
-    let weather = match lookup_lat_lon(&postcode) {
-        Some((lat, lon)) => format!(
-            "Weather location {lat:.3}, {lon:.3}. Forecast source: <a href='{}'>Open-Meteo for your postcode</a>.",
-            open_meteo_forecast_url(lat, lon)
+    // Live weather end to end: postcode → coordinates → Open-Meteo
+    // forecast → advisory outlook. On any failure, synthetic weather is
+    // shown and labelled as such — never passed off as live.
+    let (forecast, weather_note) = match fetch_forecast(&postcode) {
+        Ok((forecast, (lat, lon))) => (
+            forecast,
+            format!(
+                "Weather location {lat:.3}, {lon:.3} — only coordinates were sent to the weather service."
+            ),
         ),
-        None => "Weather lookup unavailable right now (offline?) — synthetic weather until it reconnects.".to_string(),
+        Err(e) => (
+            synthetic_forecast(),
+            format!("Live forecast unavailable ({e}) — showing synthetic weather, not a real forecast."),
+        ),
     };
+    let outlook = advisory_outlook(&profile, &ThermalModel::from_profile(&profile), &forecast);
+    let rows: String = outlook
+        .days
+        .iter()
+        .map(|d| {
+            format!(
+                "<tr><td>{}</td><td>{:.1}–{:.1} °C</td><td>{}</td><td>{}</td><td>{:.1} / {:.1} °C</td><td>{:.1} / {:.1} °C</td></tr>",
+                esc(&d.date),
+                d.outside_min_c,
+                d.outside_max_c,
+                d.morning_start.as_deref().unwrap_or("no pre-heat"),
+                d.evening_start.as_deref().unwrap_or("no pre-heat"),
+                d.indoor_at_wake_c,
+                d.dumb_indoor_at_wake_c,
+                d.indoor_at_home_c,
+                d.dumb_indoor_at_home_c,
+            )
+        })
+        .collect();
+    let notes: String = outlook
+        .notes
+        .iter()
+        .chain(outlook.assumptions.iter())
+        .map(|n| format!("<li>{}</li>", esc(n)))
+        .collect();
     let lines: String = profile
         .review_lines()
         .iter()
-        .map(|l| format!("<li>{l}</li>"))
+        .map(|l| format!("<li>{}</li>", esc(l)))
         .collect();
     format!(
-        "<!doctype html><html lang=en-GB><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Your house — BuildingManager</title><style>body{{font-family:system-ui,sans-serif;margin:0;background:#10222e;color:#eef4f6}}main{{max-width:42rem;margin:auto;padding:1.2rem}}a{{color:#e8a33d}}li{{margin:.6rem 0}}</style></head><body><main><h1>Your house, first estimate</h1><ul>{lines}</ul><p>{weather}</p><p>Next: 1–2 weeks of advisory learning to measure the real figures.</p><p><a href='/'>Back</a></p></main></body></html>"
+        "<!doctype html><html lang=en-GB><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Your house — BuildingManager</title><style>body{{font-family:system-ui,sans-serif;margin:0;background:#10222e;color:#eef4f6}}main{{max-width:48rem;margin:auto;padding:1.2rem}}a{{color:#e8a33d}}li{{margin:.6rem 0}}.card{{background:#18303f;border-radius:1rem;padding:1rem;margin:1rem 0;overflow-x:auto}}table{{border-collapse:collapse;width:100%;font-size:.92rem}}th,td{{text-align:left;padding:.45rem .5rem;border-bottom:1px solid #2a4757}}small{{color:#b9cdd6}}</style></head><body><main><h1>Your house, first estimate</h1><ul>{lines}</ul><div class=card><h2>Next 7 days — advisory predictions</h2><p>{}</p><p><small>Source: {}. {}</small></p><table><tr><th>Date</th><th>Outside</th><th>Heat from (morning)</th><th>Heat from (evening)</th><th>Indoors 07:00 advisory/timer</th><th>Indoors 16:00 advisory/timer</th></tr>{rows}</table><p>{}-day fuel estimate: advisory {:.0} kWh (£{:.2}) vs dumb timer {:.0} kWh (£{:.2}) — {:+.1}% vs timer.</p><p>Uncertainty: {}.</p><ul>{notes}</ul></div><p>Next: 1–2 weeks of advisory learning to measure the real figures.</p><p><a href='/'>Back</a></p></main></body></html>",
+        esc(&weather_note),
+        esc(&forecast.source),
+        "Advisory only — suggested start times, nothing is switched automatically.",
+        outlook.days.len(),
+        outlook.advisory_fuel_kwh,
+        outlook.advisory_cost_gbp,
+        outlook.dumb_fuel_kwh,
+        outlook.dumb_cost_gbp,
+        -outlook.saving_pct,
+        esc(&outlook.uncertainty_label),
     )
 }
 
