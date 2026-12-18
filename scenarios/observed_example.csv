@@ -1,0 +1,14 @@
+# BuildingManager observed-series example (slice 8a) - synthetic, not a real house.
+# Canonical read-only export shape: timestamp_utc,indoor_c,heating_on,fuel_kwh,setpoint_c
+# fuel_kwh is kWh in the interval ending at the timestamp. Blank = unknown, never zero.
+# This file is stale by design once its evening passes (freshness gates refuse old
+# evidence); run `buildingmanager --sample-observed` for a fresh synthetic file, or
+# `buildingmanager --check-observed scenarios/observed_example.csv` to see the gates.
+timestamp_utc,indoor_c,heating_on,fuel_kwh,setpoint_c
+2026-12-18T15:00:00+00:00,17.0,true,,20.0
+2026-12-18T15:30:00+00:00,16.7,true,0.01,20.0
+2026-12-18T16:00:00+00:00,16.4,true,0.01,20.0
+2026-12-18T16:30:00+00:00,16.1,true,0.01,20.0
+2026-12-18T17:00:00+00:00,15.8,true,0.01,20.0
+2026-12-18T17:30:00+00:00,15.5,true,0.01,20.0
+2026-12-18T18:00:00+00:00,15.2,true,0.01,20.0

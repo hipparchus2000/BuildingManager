@@ -75,13 +75,32 @@ under `--forecast` and on the dashboard. Phone push delivery is
 slice 7b, blocked on native shells/store accounts — see PLAN.md.
 Advisory only; an alert suggests starting heat, it never switches
 anything.
+Slice 8a (18 Dec 2026): read-only observed-series ingestion — the
+heating-failure signature now has real evidence to check, with no
+vendor account, credential, hardware or control. Export from a
+thermostat/sensor/meter as CSV or JSON
+(`timestamp_utc,indoor_c,heating_on,fuel_kwh[,setpoint_c]`; aliases
+accepted, blank = unknown never zero, fuel also as `fuel_kwh_30m` or
+`fuel_kwh_per_hour`), then
+`cargo run -p bm-desktop -- --check-observed <file>` validates it and
+previews the check, and
+`cargo run -p bm-desktop -- --alerts --observed <file>` records alerts
+with it (or save it as `buildingmanager-observed.csv`/`.json` next to
+the settings and `--alerts`, `--forecast` and the dashboard use it
+automatically). Evidence is freshness-gated (latest indoor/heating
+within 90 min, trend over ≥1 h, ≥2 recent fuel readings) so a stale or
+sparse export makes no claim either way; the wording is a prompt to
+check, never a diagnosis. `--sample-observed [file]` writes a fresh
+synthetic export ending now to try it; `scenarios/observed_example.csv`
+is a committed example. Vendor integrations, opt-in control, signed
+installers and auto-update remain slice 8b — see PLAN.md.
 
 ## Contents
 - `PLAN.md` — product plan and roadmap
 - `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal model + UA/C fit, meter-CSV learning loop, safety controller, weather, advisory
-- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA, `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts`, `--demo`
+- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA, `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts [--observed <file>]`, `--check-observed`, `--sample-observed`, `--demo`
 - `apps/mobile/` — iOS + Android plan (PWA now; Tauri config scaffold for slice 7b, unverified on device)
-- `scenarios/` — example presence/heating scenarios (JSON, for the Rust simulator)
+- `scenarios/` — example presence/heating scenarios (JSON) and `observed_example.csv`, the slice-8a observed-export example
 
 The original Python research simulator was removed on 17 Dec 2026 now the Rust core exists (it remains in git history). Generated output and private meter data are not committed (gitignored).
 

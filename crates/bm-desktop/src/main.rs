@@ -25,11 +25,24 @@
 //!   buildingmanager --tariff   show the tariff in use (flat/time-of-use,
 //!                              standing charge) and the dated UK price-cap
 //!                              defaults it starts from
-//!   buildingmanager --alerts [postcode]
+//!   buildingmanager --alerts [postcode] [--observed <file>]
 //!                              house-cold / dog-home / frost alert check
 //!                              (slice 7a decision engine): prints alerts
 //!                              due now and records them so it does not
-//!                              nag; quiet hours hold non-urgent alerts
+//!                              nag; quiet hours hold non-urgent alerts.
+//!                              With an observed export (slice 8a,
+//!                              --observed, or buildingmanager-observed
+//!                              .csv/.json next to the settings) the
+//!                              heating-failure signature is checked on
+//!                              real indoor/heating/fuel evidence
+//!   buildingmanager --check-observed <file>
+//!                              validate a read-only observed export
+//!                              (CSV/JSON: timestamp_utc,indoor_c,
+//!                              heating_on,fuel_kwh) and preview the
+//!                              heating-failure check; records nothing
+//!   buildingmanager --sample-observed [file]
+//!                              write a fresh synthetic observed export
+//!                              (.json for JSON) ending now
 //!   buildingmanager --demo     advisory demo on synthetic weather, no setup
 //!
 //! Settings live in `buildingmanager-settings.txt` next to the binary's
@@ -50,7 +63,9 @@ fn main() {
         }
         Some("--demo") => demo(),
         Some("--tariff") => tariff_cli(),
-        Some("--alerts") => alerts_cli(args.get(2).map(|s| s.as_str())),
+        Some("--alerts") => alerts_cli(&args[2..]),
+        Some("--check-observed") => check_observed_cli(args.get(2).map(|s| s.as_str())),
+        Some("--sample-observed") => sample_observed_cli(args.get(2).map(|s| s.as_str())),
         Some("--import-csv") => import_csv_cli(
             args.get(2).map(|s| s.as_str()),
             args.get(3).map(|s| s.as_str()),
@@ -68,7 +83,7 @@ fn main() {
             bright_fetch_cli(&profile, days.clamp(1, 366));
         }
         Some("--help") | Some("-h") => {
-            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --tariff   tariff in use + dated UK price-cap defaults\n  buildingmanager --alerts [postcode]   house-cold/dog-home/frost alert check (records sent alerts, anti-nag)\n  buildingmanager --demo    advisory demo, synthetic weather");
+            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --tariff   tariff in use + dated UK price-cap defaults\n  buildingmanager --alerts [postcode] [--observed <file>]   house-cold/dog-home/frost alert check (records sent alerts, anti-nag); observed export adds the heating-failure check\n  buildingmanager --check-observed <file>   validate a read-only observed CSV/JSON export (timestamp_utc,indoor_c,heating_on,fuel_kwh) and preview the heating-failure check\n  buildingmanager --sample-observed [file]   write a fresh synthetic observed export ending now (.json for JSON)\n  buildingmanager --demo    advisory demo, synthetic weather");
         }
         _ => wizard_cli(),
     }
@@ -417,6 +432,119 @@ fn now_epoch_hours() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Slice 8a: a loaded observed export (path, import, current evidence),
+/// a plain-English load error, or None when no file was supplied/found.
+type ObservedLoad = Option<Result<(String, ObservedImport, ObservedEvidence), String>>;
+
+fn observed_path_next_to_settings(name: &str) -> String {
+    let settings = settings_path();
+    match settings.rfind('/') {
+        Some(i) => format!("{}/{name}", &settings[..i]),
+        None => name.to_string(),
+    }
+}
+
+/// Load observed evidence: an explicit `--observed <file>` always, else
+/// `BUILDINGMANAGER_OBSERVED`, else `buildingmanager-observed.csv` /
+/// `.json` next to the settings if present (drop a thermostat/sensor
+/// export there and `--alerts`, `--forecast` and the dashboard check
+/// the heating-failure signature on it). Read-only; the file stays
+/// where the user put it and nothing is copied or uploaded.
+fn load_observed(explicit: Option<&str>) -> ObservedLoad {
+    let path = match explicit {
+        Some(p) => p.to_string(),
+        None => {
+            if let Ok(p) = std::env::var("BUILDINGMANAGER_OBSERVED") {
+                p
+            } else if std::path::Path::new(&observed_path_next_to_settings(
+                "buildingmanager-observed.csv",
+            ))
+            .exists()
+            {
+                observed_path_next_to_settings("buildingmanager-observed.csv")
+            } else if std::path::Path::new(&observed_path_next_to_settings(
+                "buildingmanager-observed.json",
+            ))
+            .exists()
+            {
+                observed_path_next_to_settings("buildingmanager-observed.json")
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(match std::fs::read_to_string(&path) {
+        Ok(text) => parse_observed(&text)
+            .map(|import| {
+                let evidence = observed_evidence(&import, (now_epoch_hours() * 60.0) as i64);
+                (path.clone(), import, evidence)
+            })
+            .map_err(|e| format!("Observed file {path}: {e}")),
+        Err(e) => Err(format!("Could not read observed file {path} ({e}).")),
+    })
+}
+
+fn observed_evidence_of(load: &ObservedLoad) -> Option<&ObservedEvidence> {
+    match load {
+        Some(Ok((_, _, evidence))) => Some(evidence),
+        _ => None,
+    }
+}
+
+fn print_observed_block(load: &ObservedLoad) {
+    match load {
+        None => println!(
+            "Observed evidence: none supplied, so the heating-failure check cannot run (no claim from a forecast alone). Supply a thermostat/sensor export with --observed <file>, or save one as {} — columns timestamp_utc,indoor_c,heating_on,fuel_kwh. Try it: buildingmanager --sample-observed, then buildingmanager --check-observed buildingmanager-sample-observed.csv",
+            observed_path_next_to_settings("buildingmanager-observed.csv")
+        ),
+        Some(Err(e)) => println!("{e} The heating-failure check cannot run on it; forecast alerts still apply."),
+        Some(Ok((path, import, evidence))) => {
+            println!(
+                "Observed evidence from {path} ({}): {}.",
+                import.source_format,
+                import.summary_line()
+            );
+            for w in &import.warnings {
+                println!("Warning: {w}");
+            }
+            for line in evidence.summary_lines() {
+                println!("{line}");
+            }
+        }
+    }
+}
+
+fn observed_block_html(load: &ObservedLoad) -> String {
+    match load {
+        None => format!(
+            "<p><small>Heating-failure check: no observed evidence yet, so no claim is made from a forecast alone. Save a thermostat/sensor export as <code>{}</code> (columns <code>timestamp_utc,indoor_c,heating_on,fuel_kwh</code>, or the same fields as JSON) and this card checks it read-only. Try <code>buildingmanager --sample-observed</code> for synthetic data.</small></p>",
+            esc(&observed_path_next_to_settings("buildingmanager-observed.csv"))
+        ),
+        Some(Err(e)) => format!(
+            "<p><small>{} The heating-failure check cannot run on it; forecast alerts still apply.</small></p>",
+            esc(e)
+        ),
+        Some(Ok((path, import, evidence))) => {
+            let lines: String = evidence
+                .summary_lines()
+                .iter()
+                .map(|l| format!("<li>{}</li>", esc(l)))
+                .collect();
+            let warnings: String = import
+                .warnings
+                .iter()
+                .map(|w| format!("<li>Warning: {}</li>", esc(w)))
+                .collect();
+            format!(
+                "<p><small>Observed evidence from <code>{}</code> ({}): {}.</small></p><ul>{lines}{warnings}</ul>",
+                esc(path),
+                esc(&import.source_format),
+                esc(&import.summary_line())
+            )
+        }
+    }
+}
+
 /// Evaluate alerts for a profile+forecast against saved anti-nag state.
 /// Returns decisions and the next state; the caller decides whether to
 /// persist (only `--alerts` does, after printing SendNow alerts).
@@ -424,6 +552,7 @@ fn evaluate_profile_alerts(
     profile: &HouseProfile,
     forecast: &Forecast,
     learned: Option<&LearnedModel>,
+    observed: Option<&ObservedEvidence>,
 ) -> (Vec<Alert>, AlertState) {
     let (model, learning) = match learned {
         Some(l) => (l.model, l.learning_state()),
@@ -433,7 +562,12 @@ fn evaluate_profile_alerts(
         ),
     };
     let outlook = advisory_outlook_with_learning(profile, &model, forecast, &learning);
-    let inputs = alert_inputs_from_outlook(profile, &outlook, now_epoch_hours());
+    let mut inputs = alert_inputs_from_outlook(profile, &outlook, now_epoch_hours());
+    if let Some(evidence) = observed {
+        // Slice 8a: real observed indoor/trend/fuel evidence for the
+        // heating-failure signature (freshness-gated in bm-core).
+        apply_observed_evidence(&mut inputs, evidence);
+    }
     evaluate_alerts(&profile.alerts, &inputs, &load_alert_state())
 }
 
@@ -450,14 +584,21 @@ fn print_alerts_preview(
     profile: &HouseProfile,
     forecast: &Forecast,
     learned: Option<&LearnedModel>,
+    observed_load: &ObservedLoad,
 ) {
     println!("\nAlerts: {}.", profile.alerts.describe());
     if !profile.alerts.enabled {
         return;
     }
-    let (alerts, _next_state) = evaluate_profile_alerts(profile, forecast, learned);
+    print_observed_block(observed_load);
+    let (alerts, _next_state) = evaluate_profile_alerts(
+        profile,
+        forecast,
+        learned,
+        observed_evidence_of(observed_load),
+    );
     if alerts.is_empty() {
-        println!("No house-cold, dog-home or frost alerts predicted in the next two days.");
+        println!("No house-cold, dog-home, frost or heating-failure alerts from the forecast and observed evidence above.");
     }
     for a in &alerts {
         println!("[{}] {} — {}", delivery_label(a.delivery), a.title, a.body);
@@ -465,11 +606,33 @@ fn print_alerts_preview(
     println!("Preview only — run --alerts to record sent alerts; phone push arrives with the native shells (slice 7b).");
 }
 
-/// `--alerts [postcode]`: the alert check. Fetches the live forecast
-/// (synthetic fallback labelled, as everywhere), evaluates, prints, and
-/// records SendNow alerts in the anti-nag state file. Held/already-
-/// alerted decisions are shown but not recorded as sent.
-fn alerts_cli(postcode_arg: Option<&str>) {
+/// `--alerts [postcode] [--observed <file>]`: the alert check. Fetches
+/// the live forecast (synthetic fallback labelled, as everywhere),
+/// evaluates (with observed evidence when an export is supplied/found,
+/// slice 8a), prints, and records SendNow alerts in the anti-nag state
+/// file. Held/already-alerted decisions are shown but not recorded.
+fn alerts_cli(rest: &[String]) {
+    let mut postcode_arg: Option<&str> = None;
+    let mut observed_arg: Option<&str> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--observed" => {
+                observed_arg = rest.get(i + 1).map(|s| s.as_str());
+                i += 2;
+            }
+            s if s.starts_with("--observed=") => {
+                observed_arg = Some(&s["--observed=".len()..]);
+                i += 1;
+            }
+            s => {
+                if postcode_arg.is_none() {
+                    postcode_arg = Some(s);
+                }
+                i += 1;
+            }
+        }
+    }
     let (profile, is_saved) = load_profile(postcode_arg);
     println!(
         "BuildingManager alerts for {} ({}, advisory only)",
@@ -497,10 +660,17 @@ fn alerts_cli(postcode_arg: Option<&str>) {
         println!("Alerts are off in settings — nothing checked, nothing recorded.");
         return;
     }
+    let observed_load = load_observed(observed_arg);
+    print_observed_block(&observed_load);
     let learned = load_learned();
-    let (alerts, next_state) = evaluate_profile_alerts(&profile, &forecast, learned.as_ref());
+    let (alerts, next_state) = evaluate_profile_alerts(
+        &profile,
+        &forecast,
+        learned.as_ref(),
+        observed_evidence_of(&observed_load),
+    );
     if alerts.is_empty() {
-        println!("No house-cold, dog-home or frost alerts predicted in the next two days. Nothing recorded.");
+        println!("No house-cold, dog-home, frost or heating-failure alerts from the forecast and observed evidence above. Nothing recorded.");
         return;
     }
     let mut sent = 0;
@@ -531,13 +701,19 @@ fn alerts_card_html(
     profile: &HouseProfile,
     forecast: &Forecast,
     learned: Option<&LearnedModel>,
+    observed_load: &ObservedLoad,
 ) -> String {
     if !profile.alerts.enabled {
         return "<div class=card><h2>Alerts</h2><p>House-cold alerts are off. Turn them on in setup/settings to get dog-home and frost-risk warnings (quiet 22:30–07:00).</p></div>".to_string();
     }
-    let (alerts, _next_state) = evaluate_profile_alerts(profile, forecast, learned);
+    let (alerts, _next_state) = evaluate_profile_alerts(
+        profile,
+        forecast,
+        learned,
+        observed_evidence_of(observed_load),
+    );
     let items: String = if alerts.is_empty() {
-        "<li>No house-cold, dog-home or frost alerts predicted in the next two days.</li>"
+        "<li>No house-cold, dog-home, frost or heating-failure alerts from the forecast and observed evidence below.</li>"
             .to_string()
     } else {
         alerts
@@ -553,9 +729,82 @@ fn alerts_card_html(
             .collect()
     };
     format!(
-        "<div class=card><h2>Alerts — house cold / dog home / frost</h2><p>{}.</p><ul>{items}</ul><p><small>Preview only: viewing this page never sends or consumes an alert. <code>buildingmanager --alerts</code> is the check that records sent alerts (anti-nag); phone push arrives with the native shells (slice 7b). Advisory only — an alert suggests starting heat, it never switches anything.</small></p></div>",
-        esc(&profile.alerts.describe())
+        "<div class=card><h2>Alerts — house cold / dog home / frost / heating check</h2><p>{}.</p><ul>{items}</ul>{}<p><small>Preview only: viewing this page never sends or consumes an alert. <code>buildingmanager --alerts</code> is the check that records sent alerts (anti-nag); phone push arrives with the native shells (slice 7b). Advisory only — an alert suggests starting heat, it never switches anything.</small></p></div>",
+        esc(&profile.alerts.describe()),
+        observed_block_html(observed_load)
     )
+}
+
+/// `--check-observed <file>`: validate a read-only observed export and
+/// preview the heating-failure check on it. Records nothing (anti-nag
+/// state untouched); `--alerts --observed <file>` is the recording
+/// check. No forecast, account or network needed.
+fn check_observed_cli(path: Option<&str>) {
+    let Some(path) = path else {
+        println!("Usage: buildingmanager --check-observed <observed.csv|observed.json>");
+        println!(
+            "Expected columns/fields: timestamp_utc,indoor_c,heating_on,fuel_kwh[,setpoint_c]"
+        );
+        println!("fuel_kwh = kWh in the interval ending at the timestamp (or fuel_kwh_30m / fuel_kwh_per_hour). Blank = unknown, never zero.");
+        println!("No export handy? buildingmanager --sample-observed");
+        return;
+    };
+    let load = load_observed(Some(path));
+    print_observed_block(&load);
+    let Some(Ok((_, _, evidence))) = &load else {
+        return;
+    };
+    let (profile, _) = load_profile(None);
+    let learning = load_learned()
+        .map(|l| l.learning_state())
+        .unwrap_or_else(LearningState::prior_only);
+    let mut inputs = AlertInputs {
+        now_hour_of_day: uk_local_hour_of_day(now_epoch_hours()),
+        now_epoch_hours: now_epoch_hours(),
+        predicted_min_indoor_c: None,
+        predicted_min_when: String::new(),
+        predicted_occupied_min_c: None,
+        predicted_occupied_when: String::new(),
+        outside_min_c: None,
+        dog_home: false,
+        advisory_start: None,
+        observed_indoor_c: None,
+        indoor_trend_c_per_hour: None,
+        recent_fuel_kwh_per_hour: None,
+        heating_expected_on: false,
+        uncertainty_pct: learning.uncertainty_pct,
+        uncertainty_label: learning.label,
+    };
+    apply_observed_evidence(&mut inputs, evidence);
+    // Preview against a fresh state: looking never consumes an alert.
+    let (alerts, _) = evaluate_alerts(&profile.alerts, &inputs, &AlertState::default());
+    if alerts.is_empty() {
+        if evidence.sufficient_for_failure_check() {
+            println!("Heating-failure check: evidence is fresh and complete, and the signature is not present (fuel flowing, temperature holding, or heating not expected on) — no prompt. This is a check, not a guarantee the heating is healthy.");
+        } else {
+            println!("Heating-failure check: not enough fresh evidence above, so no prompt and no claim either way.");
+        }
+    }
+    for a in &alerts {
+        println!("[{}] {} — {}", delivery_label(a.delivery), a.title, a.body);
+    }
+    println!("Preview only — nothing recorded. Run buildingmanager --alerts --observed {path} for the recording check (anti-nag, quiet hours; frost/heating-failure break through). Advisory only; nothing is switched.");
+}
+
+fn sample_observed_cli(path: Option<&str>) {
+    let path = path.unwrap_or("buildingmanager-sample-observed.csv");
+    let now_minutes = (now_epoch_hours() * 60.0) as i64;
+    let text = if path.to_ascii_lowercase().ends_with(".json") {
+        synthetic_observed_json(now_minutes)
+    } else {
+        synthetic_observed_csv(now_minutes)
+    };
+    match std::fs::write(path, text) {
+        Ok(()) => println!(
+            "Wrote synthetic observed export to {path}: thermostat calling for heat for 3 h ending now, indoors falling 17.0 to 15.2 °C, near-zero fuel — the heating-failure prompt-to-check signature. It is not a real house.\nTry it: buildingmanager --check-observed {path}"
+        ),
+        Err(e) => println!("Could not write {path} ({e})."),
+    }
 }
 
 fn print_outlook(profile: &HouseProfile, forecast: &Forecast) {
@@ -629,7 +878,7 @@ fn print_outlook_with(profile: &HouseProfile, forecast: &Forecast, learned: Opti
     for assumption in &outlook.assumptions {
         println!("• {assumption}");
     }
-    print_alerts_preview(profile, forecast, learned);
+    print_alerts_preview(profile, forecast, learned, &load_observed(None));
 }
 
 fn forecast_cli(postcode_arg: Option<&str>) {
@@ -1112,7 +1361,7 @@ fn outlook_card_html(
         outlook.saving_gbp,
         esc(&outlook.tariff_description),
         esc(&outlook.uncertainty_label),
-    ) + &alerts_card_html(profile, forecast, learned)
+    ) + &alerts_card_html(profile, forecast, learned, &load_observed(None))
 }
 
 /// Dashboard learning card: current fitted state (or honest absence of
@@ -1745,6 +1994,35 @@ fn bright_error_page(e: &str) -> String {
         "<!doctype html><html lang=en-GB><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Bright — BuildingManager</title><style>{PAGE_STYLE}</style></head><body><main><h1>Bright fetch failed</h1><p>{}</p><p>Nothing was changed; the previous house model still applies, and CSV import on the dashboard still works.</p><p><a href='/'>Back to dashboard</a></p></main></body></html>",
         esc(e)
     )
+}
+
+#[cfg(test)]
+mod observed_tests {
+    use super::*;
+
+    #[test]
+    fn load_observed_explicit_file_and_missing_file() {
+        let dir = std::env::temp_dir().join(format!("bm-observed-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("observed.csv");
+        let now_minutes = (now_epoch_hours() * 60.0) as i64;
+        std::fs::write(&path, synthetic_observed_csv(now_minutes)).unwrap();
+        match load_observed(Some(path.to_str().unwrap())) {
+            Some(Ok((loaded_path, import, evidence))) => {
+                assert_eq!(loaded_path, path.to_str().unwrap());
+                assert_eq!(import.points.len(), 7);
+                assert!(evidence.sufficient_for_failure_check(), "{evidence:?}");
+                assert!(evidence.heating_expected_on);
+            }
+            other => panic!("expected loaded evidence, got {other:?}"),
+        }
+        // Missing explicit file is a plain error, never silent absence.
+        match load_observed(Some(dir.join("nope.csv").to_str().unwrap())) {
+            Some(Err(e)) => assert!(e.contains("Could not read observed file"), "{e}"),
+            other => panic!("expected error, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 #[cfg(test)]

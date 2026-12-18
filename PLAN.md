@@ -36,6 +36,14 @@ crates/bm-core/      pure Rust, zero dependencies
                      hysteresis + repeat-interval anti-nag, quiet hours
                      (urgent breaks through), plain-English wording with
                      uncertainty; delivery (push) is slice 7b
+  observed           read-only observed-series ingestion (slice 8a):
+                     thermostat/sensor/meter export CSV/JSON
+                     (timestamp_utc,indoor_c,heating_on,fuel_kwh[,setpoint_c];
+                     aliases, blank = unknown, interval/half-hour/rate fuel
+                     normalised to kWh/h, duplicates merged, corrupt values
+                     counted), freshness/sufficiency-gated evidence
+                     (indoor + trend + recent fuel + calling-for-heat, timer
+                     fallback stated) feeding the 7a failure signature
   learning           half-hourly meter CSV import (Bright merged shape),
   roomtemp           room-temperature log import + half-hour merge
                      (coverage-gated "fitted" status, no interpolation),
@@ -52,7 +60,13 @@ crates/bm-desktop/   Windows/Mac/Linux binary
   --bright [days]    Glowmarkt fetch + archive merge → fit → advisory
   --tariff           tariff in use + dated price-cap defaults
   --alerts           house-cold/dog-home/frost check; records sent
-                     alerts (anti-nag state next to settings)
+                     alerts (anti-nag state next to settings);
+                     --observed <file> (or buildingmanager-observed
+                     .csv/.json next to settings) adds the observed
+                     heating-failure check
+  --check-observed   validate an observed export + preview the
+                     heating-failure check; records nothing
+  --sample-observed  fresh synthetic observed export ending now
   --sample-csv       synthetic known-truth meter data (no account needed)
   --sample-room-csv  matching synthetic room-temperature log
   local web UI       serves the wizard + dashboard on the home LAN;
@@ -238,10 +252,45 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
       Apple/Google developer accounts, real identifier + signing +
       store submission are Jeff's decisions/purchases. Nothing to do
       here until he restarts it.
-- [ ] Slice 8: thermostat integrations (read-only first — this also
-      supplies the observed indoor/fuel series the slice-7a
-      heating-failure signature needs), opt-in control, signed desktop
-      installers (Windows/macOS/Linux), auto-update.
+- [x] **Slice 8a (18 Dec 2026):** read-only observed-series ingestion —
+      the part of slice 8 that needs nobody (no vendor account,
+      credential, hardware or control). Documented export format in
+      `bm-core`: CSV or JSON, `timestamp_utc,indoor_c,heating_on,
+      fuel_kwh[,setpoint_c]` (header/field aliases; ISO or epoch
+      timestamps; heating true/false/1/0/on/off/yes/no; fuel as
+      interval kWh ending at the timestamp, `fuel_kwh_30m`, or
+      `fuel_kwh_per_hour`, normalised to a rate; blank = unknown never
+      zero; Fahrenheit/implausible values dropped and counted;
+      duplicates merged field-wise). Evidence derivation is
+      freshness/sufficiency-gated so stale/sparse exports cannot
+      trigger or clear a prompt: latest indoor/heating within 90 min,
+      trend from ≥3 readings spanning ≥1 h in the last 3 h (no gap
+      >90 min), recent fuel from ≥2 readings spanning ≥30 min in the
+      last 2 h (one reading could be meter lag), future points
+      ignored; fresh calling-for-heat wins, else the 06:00–09:00 /
+      15:30–22:30 timer schedule is the stated fallback. Wired into
+      `--alerts [--observed <file>]` (or `buildingmanager-observed
+      .csv/.json` next to settings), the `--forecast` alerts preview
+      and the dashboard alerts card (preview only, never consumes);
+      `--check-observed <file>` validates an export and previews the
+      check recording nothing; `--sample-observed [file]` writes a
+      fresh synthetic signature ending now (`.json` for JSON);
+      committed example `scenarios/observed_example.csv` (stale by
+      design later — the gates say so). Anti-nag/quiet-hours intact
+      (failure alert is urgent, breaks quiet hours, one reminder per
+      6 h); wording stays a prompt to check, never a diagnosis; no
+      settings change, old settings load as before. 40 core + 2
+      desktop tests. Verified live: synthetic CSV+JSON check fires,
+      `--alerts --observed` on the live forecast recorded it in quiet
+      hours and the re-check was anti-nag suppressed, dashboard card
+      shows the evidence, committed sample correctly refused as stale.
+      Advisory only; nothing is switched.
+- [ ] Slice 8b: thermostat vendor integrations (read-only first, over
+      the slice-8a observed format), opt-in control, signed desktop
+      installers (Windows/macOS/Linux), auto-update. Vendor logins,
+      signing certificates/accounts and any real-hardware testing are
+      Jeff's decisions/purchases — nothing to do here until he
+      restarts it.
 - [ ] Later: multi-room model (Python prototype retired 17 Dec 2026, in git history), LLM supervisor
       suggestions (bounded, logged), other countries.
 

@@ -8,3 +8,8 @@ target/
 buildingmanager-settings.txt
 buildingmanager-learned.txt
 buildingmanager-bright.txt
+buildingmanager-alert-state.txt
+buildingmanager-observed.csv
+buildingmanager-observed.json
+buildingmanager-sample-observed.json
+!scenarios/observed_example.csv
