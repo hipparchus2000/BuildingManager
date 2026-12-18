@@ -7,11 +7,15 @@
 //!                              live 7-day forecast + advisory predictions
 //!                              vs dumb-timer baseline (saved settings if
 //!                              present, else an example house)
-//!   buildingmanager --import-csv <file>
+//!   buildingmanager --import-csv <file> [room-temp.csv]
 //!                              import half-hourly meter CSV (Bright merged
-//!                              shape), fit UA/C, save the learned model
+//!                              shape), optionally merge a room-temperature
+//!                              log (timestamp_utc,room_temp_c), fit UA/C,
+//!                              save the learned model
 //!   buildingmanager --sample-csv [file]
 //!                              write synthetic sample meter data to try it
+//!   buildingmanager --sample-room-csv [file]
+//!                              write the matching synthetic room log
 //!   buildingmanager --bright-setup
 //!                              connect a Bright account at onboarding
 //!                              (login stored only on this device)
@@ -37,8 +41,12 @@ fn main() {
             serve(port);
         }
         Some("--demo") => demo(),
-        Some("--import-csv") => import_csv_cli(args.get(2).map(|s| s.as_str())),
+        Some("--import-csv") => import_csv_cli(
+            args.get(2).map(|s| s.as_str()),
+            args.get(3).map(|s| s.as_str()),
+        ),
         Some("--sample-csv") => sample_csv_cli(args.get(2).map(|s| s.as_str())),
+        Some("--sample-room-csv") => sample_room_csv_cli(args.get(2).map(|s| s.as_str())),
         Some("--forecast") => forecast_cli(args.get(2).map(|s| s.as_str())),
         Some("--bright-setup") => {
             let (profile, _) = load_profile(None);
@@ -50,7 +58,7 @@ fn main() {
             bright_fetch_cli(&profile, days.clamp(1, 366));
         }
         Some("--help") | Some("-h") => {
-            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file>   import half-hourly meter CSV (Bright merged shape), fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --demo    advisory demo, synthetic weather");
+            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --demo    advisory demo, synthetic weather");
         }
         _ => wizard_cli(),
     }
@@ -406,11 +414,13 @@ fn save_learned(learned: &LearnedModel) -> Result<String, String> {
 /// the learned model, and show the 7-day advisory it now feeds. The CSV
 /// itself is never copied or uploaded — it stays where the user put it,
 /// and only fitted parameters are saved.
-fn import_csv_cli(path: Option<&str>) {
+fn import_csv_cli(path: Option<&str>, room_path: Option<&str>) {
     let Some(path) = path else {
-        println!("Usage: buildingmanager --import-csv <path-to-bright-merged.csv>");
+        println!("Usage: buildingmanager --import-csv <path-to-bright-merged.csv> [room-temp.csv]");
         println!("Expected columns: timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c");
+        println!("Optional room-temperature log: timestamp_utc,room_temp_c (any cadence; gaps stay unknown).");
         println!("No Bright export handy? buildingmanager --sample-csv sample.csv");
+        println!("Synthetic room log to match: buildingmanager --sample-room-csv room.csv");
         return;
     };
     let text = match std::fs::read_to_string(path) {
@@ -420,8 +430,18 @@ fn import_csv_cli(path: Option<&str>) {
             return;
         }
     };
+    let room_text = match room_path {
+        Some(rp) => match std::fs::read_to_string(rp) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                println!("Could not read room-temperature log {rp} ({e}).");
+                return;
+            }
+        },
+        None => None,
+    };
     let (profile, is_saved) = load_profile(None);
-    match import_and_fit(&profile, &text, path) {
+    match import_and_fit(&profile, &text, path, room_text.as_deref()) {
         Ok((import, report, learned)) => {
             println!(
                 "Imported {path} for {} ({}).",
@@ -478,8 +498,19 @@ fn import_and_fit(
     profile: &HouseProfile,
     text: &str,
     source: &str,
+    room_text: Option<&str>,
 ) -> Result<(MeterImport, FitReport, LearnedModel), String> {
-    let import = parse_meter_csv(text)?;
+    let mut import = parse_meter_csv(text)?;
+    if let Some(room_text) = room_text {
+        let room = parse_room_temp_csv(room_text)?;
+        let merge = merge_room_temps(&mut import, &room);
+        import.warnings.push(format!(
+            "room-temperature log: {} readings ({} blank, {} duplicates, {} skipped),              covering {:.0}% of meter half-hours ({} of {}), {} readings outside the meter span; gaps not interpolated",
+            room.points.len(), room.blank_rows, room.duplicate_rows, room.skipped_rows,
+            merge.coverage_pct, merge.matched_rows, merge.total_rows, merge.unmatched_points
+        ));
+        import.warnings.extend(room.warnings.iter().cloned());
+    }
     let report = fit_meter_data(profile, &import)?;
     let learned = LearnedModel::from_fit(&report, source);
     Ok((import, report, learned))
@@ -494,6 +525,17 @@ fn sample_csv_cli(path: Option<&str>) {
              thermal mass {:.0} MJ/K). It is not a real house.\n\
              Try the learning loop: buildingmanager --import-csv {path}",
             SYNTHETIC_METER_UA_W_PER_K, SYNTHETIC_METER_C_MJ_PER_K
+        ),
+        Err(e) => println!("Could not write {path} ({e})."),
+    }
+}
+
+fn sample_room_csv_cli(path: Option<&str>) {
+    let path = path.unwrap_or("buildingmanager-sample-room.csv");
+    match std::fs::write(path, synthetic_room_temp_csv(21)) {
+        Ok(()) => println!(
+            "Wrote synthetic room-temperature log to {path}: 21 days, half-hourly,              timestamp_utc,room_temp_c, for the same known house as --sample-csv.              It is not a real house.\n\
+             Try both together: buildingmanager --import-csv <sample.csv> {path}"
         ),
         Err(e) => println!("Could not write {path} ({e})."),
     }
@@ -788,7 +830,7 @@ fn learning_card_html() -> String {
 <label>…or paste the CSV here</label>
 <textarea id="csv" name="csv" rows="6" style="width:100%;padding:.6rem;border-radius:.5rem;border:0" placeholder="timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c"></textarea>
 <p><button>Import and fit my house</button></p></form>
-<small>Blank gas means “not reported yet”, not zero. Fitting is advisory only — nothing controls your heating. Your CSV stays on this device; only fitted parameters are saved. No export handy? Run <code>buildingmanager --sample-csv</code> for synthetic sample data.</small></div>"##
+<small>Blank gas means “not reported yet”, not zero. Fitting is advisory only — nothing controls your heating. Your CSV stays on this device; only fitted parameters are saved. No export handy? Run <code>buildingmanager --sample-csv</code> for synthetic sample data. A room-temperature log (<code>timestamp_utc,room_temp_c</code>) is what earns “fitted” — merge one with <code>buildingmanager --import-csv meter.csv room.csv</code>.</small></div>"##
     )
 }
 
@@ -846,7 +888,7 @@ fn import_page(body: &str) -> String {
             "<!doctype html><html lang=en-GB><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Import — BuildingManager</title><style>{PAGE_STYLE}</style></head><body><main><h1>No CSV received</h1><p>Choose a file or paste the CSV, then try again.</p><p><a href='/'>Back</a></p></main></body></html>"
         );
     }
-    match import_and_fit(&profile, &csv, "dashboard CSV import") {
+    match import_and_fit(&profile, &csv, "dashboard CSV import", None) {
         Ok((import, report, learned)) => {
             let saved_note = match save_learned(&learned) {
                 Ok(path) => format!(

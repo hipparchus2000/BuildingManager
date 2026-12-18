@@ -1544,6 +1544,186 @@ pub fn parse_meter_csv(text: &str) -> Result<MeterImport, String> {
     Ok(import)
 }
 
+// ------------------------------------------------------- room temperatures
+//
+// Slice 5 (room-temperature logging): meter data alone cannot separate
+// "loses heat fast" from "cools slowly" — the indoor series is what earns
+// "fitted". A room sensor / thermostat export is its own CSV
+// (`timestamp_utc,room_temp_c`, any cadence); points are averaged into
+// the meter half-hour they fall in. Nothing is interpolated across gaps:
+// a half-hour with no reading stays unknown and lowers coverage, which
+// the fit reports and the status gate uses.
+
+/// Parsed room-temperature log, with the same honesty bookkeeping as
+/// the meter import: dropped rows are counted, never hidden.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomTempImport {
+    /// (epoch minutes UTC, °C), sorted, duplicates merged (last wins).
+    pub points: Vec<(i64, f64)>,
+    pub total_rows: usize,
+    pub blank_rows: usize,
+    pub duplicate_rows: usize,
+    pub skipped_rows: usize,
+    pub warnings: Vec<String>,
+}
+
+/// What merging a room log onto meter rows actually achieved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomTempMerge {
+    pub matched_rows: usize,
+    pub total_rows: usize,
+    /// Meter rows that already had an indoor temperature (kept as-is).
+    pub already_present_rows: usize,
+    /// Room points outside every meter half-hour (before/after/gaps).
+    pub unmatched_points: usize,
+    pub coverage_pct: f64,
+}
+
+/// Parse a room-temperature CSV. Header aliases cover common sensor /
+/// thermostat exports. Implausible readings (outside -10..40 °C — a
+/// sensor in a fridge or a Fahrenheit export) are skipped and counted,
+/// with a warning if many look like Fahrenheit.
+pub fn parse_room_temp_csv(text: &str) -> Result<RoomTempImport, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let header_line = lines
+        .next()
+        .ok_or_else(|| "the room-temperature CSV is empty".to_string())?;
+    let headers: Vec<String> = csv_fields(header_line)
+        .iter()
+        .map(|h| norm_header(h))
+        .collect();
+    let ts_col = find_col(
+        &headers,
+        &[
+            "timestamputc",
+            "timestamp",
+            "datetime",
+            "start",
+            "date",
+            "time",
+        ],
+    )
+    .ok_or_else(|| {
+        "no timestamp column in the room-temperature CSV — expected timestamp_utc,room_temp_c"
+            .to_string()
+    })?;
+    let temp_col = find_col(
+        &headers,
+        &[
+            "roomtempc",
+            "roomtemperaturec",
+            "tinc",
+            "tin",
+            "insidetempc",
+            "indoortempc",
+            "indoortemperaturec",
+            "temperaturec",
+            "tempc",
+            "temperature",
+        ],
+    )
+    .ok_or_else(|| {
+        "no room_temp_c column in the room-temperature CSV — expected timestamp_utc,room_temp_c"
+            .to_string()
+    })?;
+
+    let mut import = RoomTempImport {
+        points: Vec::new(),
+        total_rows: 0,
+        blank_rows: 0,
+        duplicate_rows: 0,
+        skipped_rows: 0,
+        warnings: Vec::new(),
+    };
+    let mut fahrenheit_like = 0usize;
+    for line in lines {
+        import.total_rows += 1;
+        let f = csv_fields(line);
+        let Some(epoch) = f.get(ts_col).and_then(|t| parse_timestamp_minutes(t)) else {
+            import.skipped_rows += 1;
+            continue;
+        };
+        match parse_opt_number(f.get(temp_col)) {
+            None => import.blank_rows += 1, // sensor gap: unknown, not zero
+            Some(t) if (-10.0..=40.0).contains(&t) => import.points.push((epoch, t)),
+            Some(t) => {
+                if (41.0..=110.0).contains(&t) {
+                    fahrenheit_like += 1;
+                }
+                import.skipped_rows += 1;
+            }
+        }
+    }
+    if fahrenheit_like >= 3 {
+        import.warnings.push(format!(
+            "{fahrenheit_like} readings look like Fahrenheit (41-110) and were skipped — export in °C (room_temp_c)"
+        ));
+    }
+    import.points.sort_by_key(|p| p.0);
+    let before = import.points.len();
+    import.points.dedup_by(|b, a| {
+        if a.0 == b.0 {
+            *a = *b;
+            true
+        } else {
+            false
+        }
+    });
+    import.duplicate_rows = before - import.points.len();
+    if import.points.is_empty() {
+        return Err(format!(
+            "no usable room-temperature readings ({} data rows, {} blank, {} skipped)",
+            import.total_rows, import.blank_rows, import.skipped_rows
+        ));
+    }
+    Ok(import)
+}
+
+/// Average room readings into the meter half-hours they fall in
+/// ([row start, row start + 30 min)). Existing indoor temperatures in
+/// the meter CSV win. No interpolation: uncovered half-hours stay
+/// unknown and coverage says how much of the series is measured.
+pub fn merge_room_temps(import: &mut MeterImport, room: &RoomTempImport) -> RoomTempMerge {
+    let mut matched = 0usize;
+    let mut already = 0usize;
+    let mut used = vec![false; room.points.len()];
+    // Points are sorted; walk them once alongside the sorted rows.
+    let mut start = 0usize;
+    for row in import.rows.iter_mut() {
+        while start < room.points.len() && room.points[start].0 < row.epoch_minutes {
+            start += 1;
+        }
+        let mut end = start;
+        let (mut sum, mut n) = (0.0, 0usize);
+        while end < room.points.len() && room.points[end].0 < row.epoch_minutes + 30 {
+            sum += room.points[end].1;
+            n += 1;
+            used[end] = true;
+            end += 1;
+        }
+        if row.t_in_c.is_some() {
+            already += 1;
+            matched += 1;
+        } else if n > 0 {
+            row.t_in_c = Some(sum / n as f64);
+            matched += 1;
+        }
+    }
+    let total = import.rows.len();
+    RoomTempMerge {
+        matched_rows: matched,
+        total_rows: total,
+        already_present_rows: already,
+        unmatched_points: used.iter().filter(|u| !**u).count(),
+        coverage_pct: if total > 0 {
+            100.0 * matched as f64 / total as f64
+        } else {
+            0.0
+        },
+    }
+}
+
 /// The fitted house, with everything needed to say how much to trust it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FitReport {
@@ -1565,6 +1745,10 @@ pub struct FitReport {
     pub t_out_mean_c: f64,
     pub cold_hours_below_5c: f64,
     pub t_in_points: usize,
+    /// Indoor-temperature coverage of the fitted rows, percent.
+    pub t_in_coverage_pct: f64,
+    /// Indoor-temperature RMSE of the best fit, °C (None: no series).
+    pub t_in_rmse_c: Option<f64>,
     pub heating_windows: usize,
     /// "fitted" only when the data earn it; otherwise "preliminary".
     pub status: String,
@@ -1610,6 +1794,13 @@ impl FitReport {
                 "Half-hourly {} prediction error (RMSE) {:.2} kWh. Boiler efficiency/COP is assumed from setup, not measured — it is entangled with the thermal mass.",
                 self.fuel_name, self.fuel_rmse_kwh_30m
             ),
+            match self.t_in_rmse_c {
+                Some(rmse) => format!(
+                    "Indoor temperature: measured in {:.0}% of half-hours, model RMSE {:.2} °C against it.",
+                    self.t_in_coverage_pct, rmse
+                ),
+                None => "Indoor temperature: not measured — add a room-temperature log to separate heat loss from thermal mass.".to_string(),
+            },
             format!("Uncertainty: {}.", self.learning.label),
         ];
         if !self.status_reasons.is_empty() {
@@ -1661,6 +1852,7 @@ fn heating_windows(fuel: &[f64]) -> (Vec<i32>, usize) {
 struct FitSim {
     objective: f64,
     fuel_rmse: f64,
+    tin_rmse: Option<f64>,
     fuel_model: Vec<f64>,
     /// Indoor temperature at the start of each row (for segment scoring).
     states: Vec<f64>,
@@ -1725,14 +1917,23 @@ fn simulate_fit(
         fuel_model.push(model_kwh);
     }
     let fuel_rmse = (sse / rows.len().max(1) as f64).sqrt();
+    // Indoor RMSE enters at 0.15 kWh per °C: enough to separate fast
+    // from slow cooling, not so much that a ~1 °C trajectory offset
+    // (setpoint inference, one-zone error) swamps the fuel signal and
+    // flattens the UA profile into false uncertainty.
     let objective = if tin_n > 0 {
-        fuel_rmse + 0.5 * (tin_sse / tin_n as f64).sqrt()
+        fuel_rmse + 0.15 * (tin_sse / tin_n as f64).sqrt()
     } else {
         fuel_rmse
     };
     FitSim {
         objective,
         fuel_rmse,
+        tin_rmse: if tin_n > 0 {
+            Some((tin_sse / tin_n as f64).sqrt())
+        } else {
+            None
+        },
         fuel_model,
         states,
     }
@@ -2083,11 +2284,16 @@ pub fn fit_meter_data(profile: &HouseProfile, import: &MeterImport) -> Result<Fi
             interval_width_frac * 100.0
         ));
     }
+    let t_in_coverage_pct = 100.0 * tin_points as f64 / usable.len().max(1) as f64;
     if tin_points == 0 {
         reasons.push(
             "no indoor-temperature series (room temperature is what separates fast and slow cooling)"
                 .to_string(),
         );
+    } else if t_in_coverage_pct < 50.0 {
+        reasons.push(format!(
+            "indoor temperature covers only {t_in_coverage_pct:.0}% of half-hours (want at least 50% — gaps are not interpolated)"
+        ));
     }
     let status = if reasons.is_empty() {
         "fitted"
@@ -2106,7 +2312,7 @@ pub fn fit_meter_data(profile: &HouseProfile, import: &MeterImport) -> Result<Fi
     if cold_hours < 48.0 {
         uncertainty = uncertainty.max(15.0);
     }
-    if tin_points == 0 {
+    if t_in_coverage_pct < 50.0 {
         uncertainty = uncertainty.max(12.0);
     }
     let uncertainty_pct = uncertainty.min(30.0);
@@ -2148,6 +2354,8 @@ pub fn fit_meter_data(profile: &HouseProfile, import: &MeterImport) -> Result<Fi
         t_out_mean_c: touts.iter().sum::<f64>() / touts.len() as f64,
         cold_hours_below_5c: cold_hours,
         t_in_points: tin_points,
+        t_in_coverage_pct,
+        t_in_rmse_c: best_sim.tin_rmse,
         heating_windows: n_win,
         status,
         status_reasons: reasons,
@@ -2265,7 +2473,8 @@ pub const SYNTHETIC_METER_C_MJ_PER_K: f64 = 38.0;
 /// 07:00–09:00 + 16:00–22:30 at 20 °C, deterministic ±5% noise. Lets the
 /// whole learning loop be tried and tested with no Bright account and no
 /// private data. Clearly synthetic — never presented as a real house.
-pub fn synthetic_meter_csv(days: usize) -> String {
+fn synthetic_series(days: usize) -> Vec<(i64, f64, f64, f64)> {
+    // (epoch minutes, gas kWh/30m incl. noise, t_out, t_in at row start)
     let (ua, c) = (
         SYNTHETIC_METER_UA_W_PER_K,
         SYNTHETIC_METER_C_MJ_PER_K * 1.0e6,
@@ -2273,7 +2482,7 @@ pub fn synthetic_meter_csv(days: usize) -> String {
     let eta = 0.90;
     let start = days_from_civil(2026, 1, 5) * 1440;
     let mut ta = 15.0f64;
-    let mut out = String::from("timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c\n");
+    let mut out = Vec::with_capacity(days * 48);
     for i in 0..days * 48 {
         let epoch = start + i as i64 * 30;
         let mins = epoch.rem_euclid(1440);
@@ -2281,6 +2490,7 @@ pub fn synthetic_meter_csv(days: usize) -> String {
             + 2.5 * ((i as f64 / 48.0) * 2.0 * std::f64::consts::PI - 1.0).sin()
             + 1.5 * (i as f64 / 173.0).sin();
         let on = (7 * 60..9 * 60).contains(&mins) || (16 * 60..22 * 60 + 30).contains(&mins);
+        let ta_start = ta;
         let mut gas = 0.0;
         for _ in 0..2 {
             let ph = if on {
@@ -2294,11 +2504,37 @@ pub fn synthetic_meter_csv(days: usize) -> String {
             ta += 900.0 * (ph + gains - ua * (ta - tout)) / c;
         }
         let noise = 1.0 + 0.05 * (i as f64 * 12.9898).sin();
+        out.push((epoch, gas * noise, tout, ta_start));
+    }
+    out
+}
+
+pub fn synthetic_meter_csv(days: usize) -> String {
+    let mut out = String::from("timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c\n");
+    for (epoch, gas, tout, _ta) in synthetic_series(days) {
         out.push_str(&format!(
             "{},{:.3},0.030,{:.2}\n",
             format_epoch_minutes(epoch),
-            gas * noise,
+            gas,
             tout
+        ));
+    }
+    out
+}
+
+/// Synthetic room-temperature log for the same known house as
+/// `synthetic_meter_csv` (same timestamps, indoor temperature at each
+/// half-hour start, deterministic ±0.15 °C sensor noise). Clearly
+/// synthetic — lets the room-log merge and the "fitted" gate be tried
+/// and tested with no sensor and no private data.
+pub fn synthetic_room_temp_csv(days: usize) -> String {
+    let mut out = String::from("timestamp_utc,room_temp_c\n");
+    for (i, (epoch, _gas, _tout, ta)) in synthetic_series(days).into_iter().enumerate() {
+        let noise = 0.15 * (i as f64 * 7.2331).sin();
+        out.push_str(&format!(
+            "{},{:.2}\n",
+            format_epoch_minutes(epoch),
+            ta + noise
         ));
     }
     out
@@ -3338,5 +3574,94 @@ mod tests {
             fit.ua_interval_10pct.0 <= SYNTHETIC_METER_UA_W_PER_K
                 && SYNTHETIC_METER_UA_W_PER_K <= fit.ua_interval_10pct.1
         );
+    }
+    #[test]
+    fn room_temp_parse_merge_and_honesty_counts() {
+        // 10-minute cadence, a duplicate, a blank, a Fahrenheit row, junk.
+        let csv = "timestamp_utc,room_temp_c\n\
+                   2026-01-05T00:10:00+00:00,18.0\n\
+                   2026-01-05T00:00:00+00:00,17.0\n\
+                   2026-01-05T00:20:00+00:00,19.0\n\
+                   2026-01-05T00:20:00+00:00,19.6\n\
+                   2026-01-05T01:00:00+00:00,\n\
+                   2026-01-05T01:10:00+00:00,68.0\n\
+                   2026-01-05T01:20:00+00:00,70.0\n\
+                   2026-01-05T01:30:00+00:00,66.0\n\
+                   junk,18.0\n";
+        let room = parse_room_temp_csv(csv).expect("parses");
+        assert_eq!(room.points.len(), 3);
+        assert_eq!(room.blank_rows, 1);
+        assert_eq!(room.duplicate_rows, 1);
+        assert_eq!(room.skipped_rows, 4); // 3 Fahrenheit + junk timestamp
+        assert!(room.warnings.iter().any(|w| w.contains("Fahrenheit")));
+        assert!(parse_room_temp_csv("a,b\n1,2\n").is_err());
+        assert!(parse_room_temp_csv("").is_err());
+
+        let mut imp = parse_meter_csv(
+            "timestamp_utc,gas_kwh_30m,elec_kwh_30m,t_out_c,t_in_c\n\
+             2026-01-05T00:00:00+00:00,1.0,0.1,3.0,\n\
+             2026-01-05T00:30:00+00:00,1.0,0.1,3.0,20.0\n\
+             2026-01-05T01:00:00+00:00,0.0,0.1,3.0,\n",
+        )
+        .unwrap();
+        let merge = merge_room_temps(&mut imp, &room);
+        // Row 1 averages 17/18/19.6; row 2 keeps its own 20.0; row 3 gap
+        // stays unknown — never interpolated.
+        assert!((imp.rows[0].t_in_c.unwrap() - 18.2).abs() < 0.01);
+        assert_eq!(imp.rows[1].t_in_c, Some(20.0));
+        assert_eq!(imp.rows[2].t_in_c, None);
+        assert_eq!(merge.matched_rows, 2);
+        assert_eq!(merge.already_present_rows, 1);
+        assert!((merge.coverage_pct - 66.7).abs() < 0.1);
+    }
+
+    #[test]
+    fn room_temps_earn_fitted_status_on_synthetic_house() {
+        let p = stone_house();
+        let mut imp = parse_meter_csv(&synthetic_meter_csv(21)).unwrap();
+        let room = parse_room_temp_csv(&synthetic_room_temp_csv(21)).unwrap();
+        let merge = merge_room_temps(&mut imp, &room);
+        assert_eq!(merge.coverage_pct, 100.0);
+        assert_eq!(merge.unmatched_points, 0);
+        let fit = fit_meter_data(&p, &imp).expect("fit with room temps");
+        assert!(
+            (fit.model.ua_w_per_k - SYNTHETIC_METER_UA_W_PER_K).abs() / SYNTHETIC_METER_UA_W_PER_K
+                < 0.25,
+            "UA {} vs truth {}",
+            fit.model.ua_w_per_k,
+            SYNTHETIC_METER_UA_W_PER_K
+        );
+        assert!(
+            fit.ua_interval_10pct.0 <= SYNTHETIC_METER_UA_W_PER_K
+                && SYNTHETIC_METER_UA_W_PER_K <= fit.ua_interval_10pct.1,
+            "10% interval {:?}",
+            fit.ua_interval_10pct
+        );
+        assert_eq!(fit.t_in_coverage_pct, 100.0);
+        assert!(
+            fit.t_in_rmse_c.unwrap() < 1.0,
+            "t_in RMSE {:?}",
+            fit.t_in_rmse_c
+        );
+        // 21 cold days + full indoor coverage earns "fitted" — the same
+        // data without room temps stays preliminary (test above).
+        assert_eq!(fit.status, "fitted", "reasons: {:?}", fit.status_reasons);
+        assert!(fit.learning.label.contains("knows your house"));
+        assert!(fit
+            .report_lines()
+            .iter()
+            .any(|l| l.contains("Indoor temperature: measured")));
+
+        // Sparse room log (2 days of 21): coverage gate keeps it humble.
+        let mut imp2 = parse_meter_csv(&synthetic_meter_csv(21)).unwrap();
+        let sparse = parse_room_temp_csv(&synthetic_room_temp_csv(2)).unwrap();
+        merge_room_temps(&mut imp2, &sparse);
+        let fit2 = fit_meter_data(&p, &imp2).unwrap();
+        assert_eq!(fit2.status, "preliminary");
+        assert!(fit2
+            .status_reasons
+            .iter()
+            .any(|r| r.contains("covers only")));
+        assert!(fit2.learning.uncertainty_pct >= 12.0);
     }
 }

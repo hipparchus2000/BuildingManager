@@ -30,6 +30,8 @@ crates/bm-core/      pure Rust, zero dependencies
   advisory           7-day predictions vs dumb-timer baseline,
                      uncertainty labelling (prior-only until fitted)
   learning           half-hourly meter CSV import (Bright merged shape),
+  roomtemp           room-temperature log import + half-hour merge
+                     (coverage-gated "fitted" status, no interpolation),
   bright             Glowmarkt API client core: auth/discovery/readings
                      parsers, archive-temperature merge, local-only
                      credential storage format (network in the shell)
@@ -38,10 +40,11 @@ crates/bm-core/      pure Rust, zero dependencies
 crates/bm-desktop/   Windows/Mac/Linux binary
   CLI wizard         terminal onboarding, saves settings, first-week outlook
   --forecast         live postcode → forecast + advisory table
-  --import-csv       meter CSV → UA/C fit → learned model feeds advisory
+  --import-csv       meter CSV [+ room-temp log] → UA/C fit → advisory
   --bright-setup     onboarding Bright login (stored only on device)
   --bright [days]    Glowmarkt fetch + archive merge → fit → advisory
   --sample-csv       synthetic known-truth meter data (no account needed)
+  --sample-room-csv  matching synthetic room-temperature log
   local web UI       serves the wizard + dashboard on the home LAN;
                      the phone browser is the first phone client
 apps/mobile/         iOS + Android (see its README)
@@ -156,11 +159,24 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
       Hildebrand API-enablement caveat). Verified against API-shaped
       fixtures + synthetic known-truth fit (23 core + 1 desktop tests);
       live verification needs the user's own login — one command:
-      `cargo run -p bm-desktop -- --bright-setup`. Still to come in
-      learning: room-temp logging (what earns "fitted").
-- [ ] Slice 5: native phone shells (Tauri Mobile iOS + Android) over the
+      `cargo run -p bm-desktop -- --bright-setup`.
+- [x] **Slice 5 (18 Dec 2026):** room-temperature logging — the series
+      that earns "fitted". Sensor/thermostat CSV (`timestamp_utc,
+      room_temp_c`, any cadence, header aliases; blank = gap, implausible
+      /Fahrenheit-looking readings skipped and counted) averaged into
+      meter half-hours with no interpolation across gaps; coverage
+      reported and gated (≥50% indoor coverage, plus ≥14 days, ≥48 cold
+      hours, narrow UA interval, before "fitted"; uncertainty floor ±12%
+      below that coverage). Indoor RMSE reported; fit objective weights
+      it at 0.15 kWh/°C so trajectory offset cannot swamp the fuel
+      signal. `--import-csv meter.csv room.csv`, `--sample-room-csv`
+      synthetic known-truth log: UA 210 recovered as 220 (interval
+      200–245), C 38→40 MJ/K, indoor RMSE 0.92 °C, status fitted, ±10%;
+      sparse (2-of-21-day) log stays preliminary. 25 core + 1 desktop
+      tests. Advisory only.
+- [ ] Slice 6: native phone shells (Tauri Mobile iOS + Android) over the
       same core; push notifications ("house cold, dog home").
-- [ ] Slice 6: thermostat integrations (read-only first), opt-in control,
+- [ ] Slice 7: thermostat integrations (read-only first), opt-in control,
       signed desktop installers (Windows/macOS/Linux), auto-update.
 - [ ] Later: multi-room model (Python prototype retired 17 Dec 2026, in git history), LLM supervisor
       suggestions (bounded, logged), other countries.

@@ -39,11 +39,20 @@ to disconnect), sent only to Bright over HTTPS, never logged or
 committed. CSV import remains the no-account fallback. Note Hildebrand
 may need to enable Glowmarkt API access on the account — the app says
 so plainly if sign-in works but no meters appear.
+Slice 5 (18 Dec 2026): room-temperature logging — merge a sensor/
+thermostat log (`timestamp_utc,room_temp_c`, any cadence) with
+`cargo run -p bm-desktop -- --import-csv meter.csv room.csv`; readings
+are averaged into meter half-hours, gaps are never interpolated, and
+indoor coverage (≥50%, with ≥14 days and cold weather) is what earns
+the fit "fitted" status instead of "preliminary". Indoor RMSE is
+reported. `--sample-room-csv` writes the synthetic log matching
+`--sample-csv` (known house: UA 210 recovered as 220, interval
+200–245, fitted, ±10%).
 
 ## Contents
 - `PLAN.md` — product plan and roadmap
 - `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal model + UA/C fit, meter-CSV learning loop, safety controller, weather, advisory
-- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding), `--serve` web UI/PWA, `--forecast`, `--import-csv`/`--sample-csv`, `--bright-setup`/`--bright`, `--demo`
+- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding), `--serve` web UI/PWA, `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--demo`
 - `apps/mobile/` — iOS + Android plan (PWA now, native shells later)
 - `scenarios/` — example presence/heating scenarios (JSON, for the Rust simulator)
 
