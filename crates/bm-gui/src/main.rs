@@ -5,10 +5,12 @@
 //! review, same steps as bm-core's WizardStep), dashboard with live
 //! forecast + advisory, rooms, supervisor suggestions and settings.
 //! All domain logic lives in bm-core; this shell only renders it and
-//! does file/network I/O the same way bm-desktop does (settings in
-//! `buildingmanager-settings.txt`, Bright login in
-//! `buildingmanager-bright.txt`, forecast via system curl so no TLS
-//! library is bundled). Nothing here controls heating: advisory only.
+//! does file/network I/O the same way bm-desktop does (same local
+//! settings files, forecast and Bright fetch via system curl so no
+//! TLS library is bundled). Bright connect / fetch / refit /
+//! disconnect all happen inside the GUI — the user is never sent to
+//! a terminal or told to delete a file. Nothing here controls
+//! heating: advisory only.
 //!
 //! Run: `cargo run -p bm-gui`
 
@@ -48,24 +50,42 @@ fn load_profile() -> Option<HouseProfile> {
         .ok()
         .and_then(|t| HouseProfile::from_settings(&t))
 }
-fn save_profile(p: &HouseProfile) -> Result<String, String> {
-    let path = settings_path();
-    std::fs::write(&path, p.to_settings())
-        .map(|()| path.clone())
-        .map_err(|e| format!("could not save settings to {path} ({e})"))
+fn save_profile(p: &HouseProfile) -> Result<(), String> {
+    std::fs::write(settings_path(), p.to_settings()).map_err(|e| {
+        format!("Your settings could not be saved on this device ({e}). Please try again.")
+    })
+}
+fn save_learned(learned: &LearnedModel) -> Result<(), String> {
+    // Same format bm-desktop writes: fitted parameters only.
+    std::fs::write(learned_path(), learned.to_settings()).map_err(|e| {
+        format!("Your updated house model could not be saved on this device ({e}).")
+    })
 }
 fn load_learned() -> Option<LearnedModel> {
     std::fs::read_to_string(learned_path())
         .ok()
         .and_then(|t| LearnedModel::from_settings(&t))
 }
-fn bright_saved() -> bool {
+fn load_bright() -> Option<BrightCredentials> {
     std::fs::read_to_string(bright_path())
         .ok()
         .and_then(|t| BrightCredentials::from_settings(&t))
-        .is_some()
 }
-fn save_bright(creds: &BrightCredentials) -> Result<String, String> {
+fn bright_saved() -> bool {
+    load_bright().is_some()
+}
+/// Disconnect Bright: remove the saved login from this device.
+/// Already-absent is success — the user asked for disconnected.
+fn disconnect_bright() -> Result<(), String> {
+    match std::fs::remove_file(bright_path()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "Bright could not be disconnected on this device ({e}). Please try again."
+        )),
+    }
+}
+fn save_bright(creds: &BrightCredentials) -> Result<(), String> {
     let path = bright_path();
     #[cfg(unix)]
     {
@@ -77,15 +97,19 @@ fn save_bright(creds: &BrightCredentials) -> Result<String, String> {
             .truncate(true)
             .mode(0o600)
             .open(&path)
-            .map_err(|e| format!("could not save Bright login to {path} ({e})"))?;
+            .map_err(|e| {
+                format!("Your Bright login could not be saved on this device ({e}).")
+            })?;
         let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-        f.write_all(creds.to_settings().as_bytes())
-            .map_err(|e| format!("could not save Bright login to {path} ({e})"))?;
+        f.write_all(creds.to_settings().as_bytes()).map_err(|e| {
+            format!("Your Bright login could not be saved on this device ({e}).")
+        })?;
     }
     #[cfg(not(unix))]
-    std::fs::write(&path, creds.to_settings())
-        .map_err(|e| format!("could not save Bright login to {path} ({e})"))?;
-    Ok(path)
+    std::fs::write(&path, creds.to_settings()).map_err(|e| {
+        format!("Your Bright login could not be saved on this device ({e}).")
+    })?;
+    Ok(())
 }
 
 // ------------------------------------------------------------------ network
@@ -97,10 +121,10 @@ fn curl_get(url: &str) -> Result<String, String> {
     let out = Command::new("curl")
         .args(["-s", "--max-time", "10", url])
         .output()
-        .map_err(|e| format!("could not run curl ({e})"))?;
+        .map_err(|_| "no response — check your internet connection".to_string())?;
     let body = String::from_utf8_lossy(&out.stdout).to_string();
     if body.trim().is_empty() {
-        Err("no response (offline?)".to_string())
+        Err("no response — check your internet connection".to_string())
     } else {
         Ok(body)
     }
@@ -115,6 +139,205 @@ fn fetch_forecast(pc: &Postcode) -> Result<Forecast, String> {
     parse_open_meteo_forecast(&body)
         .ok_or_else(|| "weather service returned data we could not read".to_string())
 }
+/// Days of Bright history fetched on connect / refit (same as the
+/// desktop dashboard default).
+const BRIGHT_FETCH_DAYS: i64 = 21;
+
+/// Known account state, worded for the user: sign-in worked, but the
+/// account exposes no meters to us yet.
+fn bright_no_meters_message() -> String {
+    "Bright sign-in worked, but no gas or electricity meters were found on      your account yet. Meter data can take a while to appear on a new      account, or Hildebrand may need to enable data access for it — their      support team can check. Nothing was changed; your previous house      model still applies. Please try again in a few days."
+        .to_string()
+}
+
+/// HTTPS request via system curl. Headers/body (which may carry the
+/// password or token) go through curl's stdin config, never argv, so
+/// secrets never appear in process lists. Returns (status, body).
+fn curl_request(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Result<(u32, String), String> {
+    use std::io::Write;
+    fn cfg_escape(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+    let unreachable = || {
+        "Bright could not be reached — check your internet connection and          try again. Nothing was changed."
+            .to_string()
+    };
+    let mut config = format!(
+        "url = \"{}\"\nrequest = \"{}\"\nsilent\nshow-error\nmax-time = 30\nwrite-out = \"\\n%{{http_code}}\"\n",
+        cfg_escape(url),
+        method
+    );
+    for (k, v) in headers {
+        config.push_str(&format!(
+            "header = \"{}: {}\"\n",
+            cfg_escape(k),
+            cfg_escape(v)
+        ));
+    }
+    if let Some(b) = body {
+        config.push_str(&format!("data = \"{}\"\n", cfg_escape(b)));
+    }
+    let mut child = Command::new("curl")
+        .args(["-K", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|_| unreachable())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(config.as_bytes()).ok();
+    }
+    let out = child.wait_with_output().map_err(|_| unreachable())?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let (body, status) = match text.rfind('\n') {
+        Some(i) => (
+            text[..i].to_string(),
+            text[i + 1..].trim().parse::<u32>().unwrap_or(0),
+        ),
+        None => (text.clone(), 0),
+    };
+    if status == 0 {
+        return Err(unreachable());
+    }
+    Ok((status, body))
+}
+
+fn bright_get(token: &str, url: &str) -> Result<String, String> {
+    let (status, body) = curl_request(
+        "GET",
+        url,
+        &[
+            ("Content-Type", "application/json"),
+            ("applicationId", BRIGHT_APPLICATION_ID),
+            ("token", token),
+        ],
+        None,
+    )?;
+    if status == 200 {
+        Ok(body)
+    } else {
+        Err(bright_http_error(status, &body))
+    }
+}
+
+/// What a successful Bright fetch hands back to the UI thread.
+struct BrightOutcome {
+    learned: LearnedModel,
+    lines: Vec<String>,
+}
+
+/// Authenticate, discover meters, fetch recent half-hourly gas +
+/// electricity, merge outside temperatures for the postcode, and
+/// refit — the same pipeline bm-desktop runs, inside the GUI.
+/// Runs on a background thread; errors are worded for the user.
+fn bright_fetch_and_fit(
+    profile: &HouseProfile,
+    creds: &BrightCredentials,
+    days: i64,
+) -> Result<BrightOutcome, String> {
+    let (status, body) = curl_request(
+        "POST",
+        &bright_auth_url(),
+        &[
+            ("Content-Type", "application/json"),
+            ("applicationId", BRIGHT_APPLICATION_ID),
+        ],
+        Some(&bright_auth_body(&creds.username, &creds.password)),
+    )?;
+    if status != 200 {
+        return Err(bright_http_error(status, &body));
+    }
+    let token = parse_bright_token(&body)?;
+    let entities = parse_bright_entity_ids(&bright_get(&token, &bright_virtual_entities_url())?);
+    let mut resources: Vec<BrightResource> = Vec::new();
+    for id in &entities {
+        let detail = bright_get(&token, &bright_virtual_entity_url(id))?;
+        resources.extend(parse_bright_resources(&detail));
+    }
+    let find = |classifier: &str| resources.iter().find(|r| r.classifier == classifier);
+    let gas_res = find("gas.consumption");
+    let elec_res = find("electricity.consumption");
+    if gas_res.is_none() && elec_res.is_none() {
+        return Err(bright_no_meters_message());
+    }
+    let now_min = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 60) as i64)
+        .unwrap_or(0);
+    let start_min = now_min - days.clamp(1, 366) * 1440;
+    let fetch = |res: Option<&BrightResource>| -> Result<Vec<(i64, Option<f64>)>, String> {
+        let mut out = Vec::new();
+        if let Some(res) = res {
+            for (from, to) in bright_reading_chunks(start_min, now_min) {
+                let json = bright_get(&token, &bright_readings_url(&res.id, &from, &to))?;
+                out.extend(parse_bright_readings(&json)?);
+            }
+        }
+        Ok(out)
+    };
+    let gas = fetch(gas_res)?;
+    let elec = fetch(elec_res)?;
+    if gas.iter().all(|(_, v)| v.is_none()) && elec.iter().all(|(_, v)| v.is_none()) {
+        return Err(format!(
+            "Bright returned no meter readings for the last {days} days yet.              New accounts can take a while to populate — please try again in              a few days. Nothing was changed."
+        ));
+    }
+    // Outside temperatures for the same period; only map coordinates
+    // for the postcode go to the weather service.
+    let lookup = curl_get(&postcode_lookup_url(&profile.postcode)).map_err(|_| {
+        "Your postcode could not be looked up for outside temperatures —          check your internet connection and try again. Nothing was changed."
+            .to_string()
+    })?;
+    let (lat, lon) = parse_postcodes_io_lat_lon(&lookup).ok_or_else(|| {
+        "Your postcode was not found, so outside temperatures could not be          fetched. Check the postcode in Settings and try again."
+            .to_string()
+    })?;
+    let start_date = epoch_minutes_to_iso(start_min)[..10].to_string();
+    let end_date = epoch_minutes_to_iso(now_min)[..10].to_string();
+    let archive = curl_get(&open_meteo_archive_utc_url(lat, lon, &start_date, &end_date))
+        .map_err(|_| {
+            "Outside temperatures could not be fetched — check your internet              connection and try again. Nothing was changed."
+                .to_string()
+        })?;
+    let temps = parse_open_meteo_archive_temps(&archive).ok_or_else(|| {
+        "The weather service returned data we could not read. Please try          again later; nothing was changed."
+            .to_string()
+    })?;
+    let import = merge_bright_readings(&gas, &elec, &temps);
+    let report = fit_meter_data(profile, &import)?;
+    let learned = LearnedModel::from_fit(&report, "Bright account");
+    let mut lines = vec![format!(
+        "Fetched {} half-hours of meter data from Bright ({} not reported yet, {} duplicates merged) and refitted your house model.",
+        import.rows.len(),
+        import.blank_fuel_rows,
+        import.duplicate_rows
+    )];
+    lines.extend(report.report_lines().into_iter().map(|l| {
+        l.replace(
+            "add a room-temperature log to separate heat loss from thermal mass",
+            "room-temperature data would help separate heat loss from thermal mass",
+        )
+    }));
+    Ok(BrightOutcome { learned, lines })
+}
+
+/// Word a Bright failure for the GUI: shared core messages mention
+/// fallbacks this app does not offer, and parser detail is not the
+/// user's problem.
+fn bright_user_error(e: &str) -> String {
+    if e.starts_with("Bright readings") {
+        return "Bright returned meter data we could not read. Please try                 again later; nothing was changed."
+            .to_string();
+    }
+    e.replace(" CSV import still works meanwhile.", " Nothing was changed.")
+        .replace(" CSV import still works.", " Nothing was changed.")
+}
+
 fn now_epoch_hours() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -203,7 +426,8 @@ impl Draft {
     }
     /// Build a profile, preserving rooms/couplings/alerts from `base`
     /// when editing an existing house. Flat tariff from the GUI fields
-    /// (time-of-use bands remain editable via settings/CLI for now).
+    /// (the GUI edits a flat rate; time-of-use bands are not yet
+    /// editable here).
     fn to_profile(&self, base: Option<&HouseProfile>) -> Result<HouseProfile, String> {
         let postcode = Postcode::parse(&self.postcode)?;
         let tariff = Tariff::flat(
@@ -260,6 +484,11 @@ struct App {
     forecast_note: String,
     forecast_rx: Option<Receiver<Result<Forecast, String>>>,
     status: String,
+    bright_connected: bool,
+    bright_rx: Option<Receiver<Result<BrightOutcome, String>>>,
+    /// (is_error, lines) shown in the Bright card.
+    bright_message: Option<(bool, Vec<String>)>,
+    confirm_disconnect: bool,
 }
 
 impl App {
@@ -280,6 +509,10 @@ impl App {
                 .to_string(),
             forecast_rx: None,
             status: String::new(),
+            bright_connected: bright_saved(),
+            bright_rx: None,
+            bright_message: None,
+            confirm_disconnect: false,
         }
     }
     fn model_learning(&self, p: &HouseProfile) -> (ThermalModel, LearningState) {
@@ -318,11 +551,99 @@ impl App {
             }
         }
     }
-    fn finish_onboarding(&mut self) {
+    fn bright_busy(&self) -> bool {
+        self.bright_rx.is_some()
+    }
+    /// Fetch latest Bright data and refit, on a background thread so
+    /// the window stays responsive. Result lands in poll_bright.
+    fn start_bright_fetch(&mut self, ctx: &egui::Context) {
+        if self.bright_busy() {
+            return;
+        }
+        let (Some(profile), Some(creds)) = (self.profile.clone(), load_bright()) else {
+            self.bright_connected = false;
+            self.bright_message = Some((
+                true,
+                vec!["Bright is not connected. Connect your account below to fetch meter data.".to_string()],
+            ));
+            return;
+        };
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(bright_fetch_and_fit(&profile, &creds, BRIGHT_FETCH_DAYS));
+            ctx.request_repaint();
+        });
+        self.bright_rx = Some(rx);
+        self.bright_message = None;
+        self.confirm_disconnect = false;
+    }
+    fn poll_bright(&mut self) {
+        let Some(rx) = &self.bright_rx else { return };
+        let Ok(result) = rx.try_recv() else { return };
+        self.bright_rx = None;
+        match result {
+            Ok(outcome) => {
+                let mut lines = outcome.lines;
+                match save_learned(&outcome.learned) {
+                    Ok(()) => lines.push(
+                        "Your house model has been updated and saved on this device.".to_string(),
+                    ),
+                    Err(e) => lines.push(e),
+                }
+                self.learned = Some(outcome.learned);
+                self.bright_message = Some((false, lines));
+            }
+            Err(e) => {
+                self.bright_message = Some((true, vec![bright_user_error(&e)]));
+            }
+        }
+    }
+    /// Connect from the Settings card: save the login on this device,
+    /// then fetch and refit straight away.
+    fn connect_bright(&mut self, ctx: &egui::Context) {
+        if self.draft.bright_user.trim().is_empty() || self.draft.bright_pass.is_empty() {
+            self.bright_message = Some((
+                true,
+                vec!["Enter your Bright username and password to connect.".to_string()],
+            ));
+            return;
+        }
+        let creds = BrightCredentials {
+            username: self.draft.bright_user.trim().to_string(),
+            password: self.draft.bright_pass.clone(),
+        };
+        self.draft.bright_pass.clear();
+        match save_bright(&creds) {
+            Ok(()) => {
+                self.bright_connected = true;
+                self.draft.bright_user.clear();
+                self.start_bright_fetch(ctx);
+            }
+            Err(e) => self.bright_message = Some((true, vec![e])),
+        }
+    }
+    fn disconnect_bright(&mut self) {
+        match disconnect_bright() {
+            Ok(()) => {
+                self.bright_connected = false;
+                self.confirm_disconnect = false;
+                self.bright_message = Some((
+                    false,
+                    vec![
+                        "Bright disconnected. Your saved login has been removed from this device; your house model is unchanged.".to_string(),
+                    ],
+                ));
+            }
+            Err(e) => self.bright_message = Some((true, vec![e])),
+        }
+    }
+    fn finish_onboarding(&mut self, ctx: &egui::Context) {
         match self.draft.to_profile(None) {
             Ok(p) => match save_profile(&p) {
-                Ok(path) => {
-                    self.status = format!("Saved to {path}. Advisory only for the first 1–2 weeks.");
+                Ok(()) => {
+                    self.status =
+                        "Setup saved. Advisory only for the first 1–2 weeks.".to_string();
                     if !self.draft.bright_user.trim().is_empty()
                         && !self.draft.bright_pass.is_empty()
                     {
@@ -331,16 +652,21 @@ impl App {
                             password: self.draft.bright_pass.clone(),
                         };
                         match save_bright(&creds) {
-                            Ok(bp) => {
-                                self.status +=
-                                    &format!(" Bright login saved on this device ({bp}).")
+                            Ok(()) => {
+                                self.bright_connected = true;
+                                self.status += " Bright connected — fetching your recent meter data now; see Settings for progress.";
                             }
                             Err(e) => self.status += &format!(" {e}"),
                         }
                         self.draft.bright_pass.clear();
+                        self.draft.bright_user.clear();
                     }
                     self.profile = Some(p);
                     self.tab = Tab::Dashboard;
+                    if self.bright_connected {
+                        // Fetch + refit in the background straight away.
+                        self.start_bright_fetch(ctx);
+                    }
                 }
                 Err(e) => self.status = e,
             },
@@ -480,7 +806,7 @@ fn choice<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, value: &mut T, op
 }
 
 impl App {
-    fn wizard_ui(&mut self, ui: &mut egui::Ui) {
+    fn wizard_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let steps = WizardStep::all();
         let step = steps[self.wizard_step.min(steps.len() - 1)];
         muted(ui, format!("SETUP · STEP {} OF {}", self.wizard_step + 1, steps.len()));
@@ -488,7 +814,13 @@ impl App {
             .fill(AMBER).desired_height(8.0));
         ui.add_space(10.0);
         ui.heading(step.title());
-        muted(ui, step.help());
+        // The shared step help mentions fallbacks this app does not
+        // offer; word the Bright step for the GUI.
+        muted(ui, if step == WizardStep::SmartMeter {
+            "Connect your Bright account and half-hourly meter data arrive automatically — that is how the house learns itself. No Bright account? Skip this step; you can connect later in Settings.".to_string()
+        } else {
+            step.help().to_string()
+        });
         ui.add_space(8.0);
         let d = &mut self.draft;
         match step {
@@ -565,20 +897,24 @@ impl App {
                 ui.add(egui::Slider::new(&mut d.tariff_flat_p, 0.0..=60.0).text("Unit rate p/kWh"));
                 ui.add(egui::Slider::new(&mut d.tariff_standing_p, 0.0..=120.0).text("Standing charge p/day"));
                 ui.label(&d.tariff_label);
-                ui.label("Flat rate here; time-of-use bands can be edited later (settings file / CLI).");
+                muted(ui, "Flat rate here. On a time-of-use tariff, enter your average unit rate for now.");
             }
             WizardStep::SmartMeter => {
-                if bright_saved() {
-                    ui.label("Bright login already saved on this device. Delete buildingmanager-bright.txt to disconnect.");
+                if self.bright_connected {
+                    egui::Frame::none().fill(AMBER_SOFT).stroke(egui::Stroke::new(1.0, AMBER))
+                        .rounding(12.0).inner_margin(12.0).show(ui, |ui| {
+                            ui.label(egui::RichText::new("Bright connected").strong().color(TEAL));
+                            muted(ui, "Your Bright account is already connected on this device. Leave the fields below blank to keep using it, or enter a different login to replace it. You can disconnect any time in Settings.");
+                        });
                 }
                 ui.label("Bright username (email):");
                 ui.text_edit_singleline(&mut d.bright_user);
                 ui.label("Bright password:");
                 ui.add(egui::TextEdit::singleline(&mut d.bright_pass).password(true));
-                ui.label("Stored only on this device, sent only to Bright over HTTPS. Leave blank to skip — CSV import works instead. Fetching/fitting currently runs via: cargo run -p bm-desktop -- --bright");
+                muted(ui, "Your login is stored only on this device and sent only to Bright over a secure connection. Leave blank to skip — you can connect later in Settings. When setup finishes, BuildingManager fetches your recent meter data and fits your house model automatically.");
             }
             WizardStep::SensorsOptional => {
-                ui.label("No sensors needed to start. Room temperature exports can be checked later with the CLI (--check-rooms); learning is slower without them and the app says so.");
+                ui.label("No sensors needed to start. Learning is slower without room temperatures, and the app says so plainly until the model earns better.");
             }
             WizardStep::Review => match d.to_profile(None) {
                 Ok(p) => {
@@ -612,7 +948,7 @@ impl App {
                 .add_enabled(postcode_ok, egui::Button::new("Save and start learning"))
                 .clicked()
             {
-                self.finish_onboarding();
+                self.finish_onboarding(ctx);
             }
         });
         if !self.status.is_empty() {
@@ -666,6 +1002,12 @@ impl App {
             }
             muted(ui, self.forecast_note.clone());
         });
+        if self.bright_busy() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Fetching your latest Bright meter data and refitting your house model…");
+            });
+        }
         if let Some(l) = &self.learned {
             muted(ui, format!("Learned model: {} ({})", l.status, l.source));
         }
@@ -824,7 +1166,7 @@ impl App {
                     });
                 });
                 card(ui, |ui| muted(ui, format!(
-                    "Honest labels: room shares, gains and coupling are assumptions you can edit in the settings file/dashboard — not measurements. Whole-house uncertainty ±{:.0}% applies to every room figure, and whole-house advice remains the default.",
+                    "Honest labels: room shares, gains and coupling are assumptions, not measurements. Whole-house uncertainty ±{:.0}% applies to every room figure, and whole-house advice remains the default.",
                     learning.uncertainty_pct)));
             }
             Err(e) => { ui.colored_label(egui::Color32::RED, e); }
@@ -870,8 +1212,8 @@ impl App {
         card(ui, |ui| muted(ui, "Advisory only — suggestions never control your heating, and ignoring one carries no penalty in the app."));
     }
 
-    fn settings_ui(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "Settings", format!("Saved on this device · {}", settings_path()));
+    fn settings_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        page_header(ui, "Settings", "Saved on this device".to_string());
         hero(ui, "Your house, your numbers.",
             "Postcode, comfort temperatures and tariff drive every estimate. Edit them from your bill and your own comfort — nothing here is a hidden default.",
             format!("{:.1}°C", self.draft.comfort_c), "comfort temperature");
@@ -901,25 +1243,13 @@ impl App {
         ui.add(egui::Slider::new(&mut d.tariff_flat_p, 0.0..=60.0).text("Unit rate p/kWh"));
         ui.add(egui::Slider::new(&mut d.tariff_standing_p, 0.0..=120.0).text("Standing charge p/day"));
         ui.label(&d.tariff_label);
-        });
-        card(ui, |ui| {
-        section_title(ui, "Smart meter (Bright)");
-        ui.label(if bright_saved() {
-            "Bright login saved on this device (delete buildingmanager-bright.txt to disconnect). Fetch/fit: cargo run -p bm-desktop -- --bright"
-        } else {
-            "No Bright login saved. Add one below, or use CSV import."
-        });
-        ui.label("Bright username (email):");
-        ui.text_edit_singleline(&mut self.draft.bright_user);
-        ui.label("Bright password:");
-        ui.add(egui::TextEdit::singleline(&mut self.draft.bright_pass).password(true));
-        });
+        muted(ui, "Flat rate here. On a time-of-use tariff, enter your average unit rate for now.");
         ui.horizontal(|ui| {
             if ui.button("Save settings").clicked() {
                 match self.draft.to_profile(self.profile.as_ref()) {
                     Ok(p) => match save_profile(&p) {
-                        Ok(path) => {
-                            self.status = format!("Saved to {path}.");
+                        Ok(()) => {
+                            self.status = "Settings saved.".to_string();
                             self.profile = Some(p);
                         }
                         Err(e) => self.status = e,
@@ -927,30 +1257,110 @@ impl App {
                     Err(e) => self.status = e,
                 }
             }
-            if ui.button("Save Bright login").clicked() {
-                if self.draft.bright_user.trim().is_empty() || self.draft.bright_pass.is_empty() {
-                    self.status = "Enter Bright username and password first.".to_string();
-                } else {
-                    let creds = BrightCredentials {
-                        username: self.draft.bright_user.trim().to_string(),
-                        password: self.draft.bright_pass.clone(),
-                    };
-                    self.status = match save_bright(&creds) {
-                        Ok(path) => format!("Bright login saved on this device ({path})."),
-                        Err(e) => e,
-                    };
-                    self.draft.bright_pass.clear();
-                }
-            }
             if ui.button("Re-run onboarding wizard").clicked() {
                 self.profile = None;
                 self.wizard_step = 0;
                 self.draft = Draft::default();
+                self.bright_message = None;
+                self.confirm_disconnect = false;
             }
         });
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
+        });
+        self.bright_card_ui(ui, ctx);
+    }
+
+    /// Smart meter (Bright) card: connect, fetch latest data and
+    /// refit, or disconnect — all inside the app.
+    fn bright_card_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let busy = self.bright_busy();
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_title(ui, "Smart meter (Bright)");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.bright_connected {
+                        ui.label(egui::RichText::new("● Bright connected").strong().color(TEAL));
+                    } else {
+                        ui.label(egui::RichText::new("○ Not connected").color(MUTED));
+                    }
+                });
+            });
+            if self.bright_connected {
+                muted(ui, "Your Bright login is stored only on this device and sent only to Bright over a secure connection. Fetching brings in your recent half-hourly meter data and refits your house model.");
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("Fetch latest data & refit")).clicked() {
+                        self.start_bright_fetch(ctx);
+                    }
+                    if !self.confirm_disconnect
+                        && ui.add_enabled(!busy, egui::Button::new("Disconnect")).clicked()
+                    {
+                        self.confirm_disconnect = true;
+                    }
+                });
+                if self.confirm_disconnect && !busy {
+                    egui::Frame::none().fill(AMBER_SOFT).stroke(egui::Stroke::new(1.0, AMBER))
+                        .rounding(12.0).inner_margin(12.0).show(ui, |ui| {
+                            ui.label(egui::RichText::new("Disconnect Bright?").strong());
+                            muted(ui, "Your saved login will be removed from this device and meter data will stop arriving. Your house model stays as it is, and you can reconnect any time.");
+                            ui.horizontal(|ui| {
+                                if ui.button("Yes, disconnect").clicked() {
+                                    self.disconnect_bright();
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.confirm_disconnect = false;
+                                }
+                            });
+                        });
+                }
+            } else {
+                muted(ui, "Connect your Bright account and half-hourly meter data arrive automatically — that is how the house learns itself. Your login is stored only on this device and sent only to Bright over a secure connection.");
+                ui.label("Bright username (email):");
+                ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.draft.bright_user));
+                ui.label("Bright password:");
+                ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.draft.bright_pass).password(true));
+                let can_connect = !busy
+                    && !self.draft.bright_user.trim().is_empty()
+                    && !self.draft.bright_pass.is_empty();
+                if ui.add_enabled(can_connect, egui::Button::new("Connect Bright")).clicked() {
+                    self.connect_bright(ctx);
+                }
+                if !can_connect && !busy {
+                    muted(ui, "Enter your Bright username and password to connect.");
+                }
+            }
+            if busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!(
+                        "Fetching the last {BRIGHT_FETCH_DAYS} days from Bright and refitting your house model…"
+                    ));
+                });
+            }
+            if let Some((is_error, lines)) = &self.bright_message {
+                let (fill, stroke) = if *is_error {
+                    (egui::Color32::from_rgb(253, 236, 232), egui::Color32::from_rgb(214, 120, 100))
+                } else {
+                    (AMBER_SOFT, AMBER)
+                };
+                egui::Frame::none().fill(fill).stroke(egui::Stroke::new(1.0, stroke))
+                    .rounding(12.0).inner_margin(12.0).show(ui, |ui| {
+                        ui.label(egui::RichText::new(if *is_error {
+                            "Bright fetch did not complete"
+                        } else {
+                            "Bright"
+                        }).strong().color(if *is_error {
+                            egui::Color32::from_rgb(150, 50, 35)
+                        } else {
+                            TEAL
+                        }));
+                        for line in lines {
+                            ui.label(line);
+                        }
+                    });
+            }
+        });
     }
 }
 
@@ -995,6 +1405,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         apply_theme(ctx);
         self.poll_fetch();
+        self.poll_bright();
         if self.profile.is_none() {
             egui::SidePanel::left("onboarding-brand").exact_width(380.0)
                 .frame(egui::Frame::none().fill(TEAL_DARK).inner_margin(36.0))
@@ -1022,7 +1433,7 @@ itself well.")
             egui::CentralPanel::default().show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.set_max_width(760.0);
-                    self.wizard_ui(ui);
+                    self.wizard_ui(ui, ctx);
                 });
             });
             return;
@@ -1065,7 +1476,7 @@ itself well.")
                 Tab::Dashboard => self.dashboard_ui(ui, ctx),
                 Tab::Rooms => self.rooms_ui(ui),
                 Tab::Suggestions => self.suggestions_ui(ui),
-                Tab::Settings => self.settings_ui(ui),
+                Tab::Settings => self.settings_ui(ui, ctx),
             });
         });
     }
@@ -1116,6 +1527,73 @@ mod tests {
         let back = HouseProfile::from_settings(&p.to_settings()).unwrap();
         assert_eq!(back.postcode.to_string(), "SW1A 1AA");
         assert_eq!(back.comfort_c, p.comfort_c);
+    }
+
+    #[test]
+    fn ui_strings_have_no_cli_or_file_leakage() {
+        // Everything before the test module is what can reach the
+        // screen (plus comments/path helpers, which are not UI).
+        let src = include_str!("main.rs");
+        let ui_src = src.split("#[cfg(test)]").next().unwrap();
+        for forbidden in [
+            concat!("cargo run -p bm-", "desktop"),
+            concat!("--", "bright"),
+            concat!("--check-", "rooms"),
+            concat!("delete buildingmanager-", "bright.txt"),
+            concat!("settings ", "file / CLI"),
+            concat!("Saved to {", "path}"),
+            concat!("CSV import works ", "instead"),
+        ] {
+            assert!(
+                !ui_src.contains(forbidden),
+                "GUI source leaks {forbidden:?} towards the UI"
+            );
+        }
+        // The professional Bright card is present.
+        for expected in [
+            "Bright connected",
+            "Fetch latest data & refit",
+            "Connect Bright",
+            "Yes, disconnect",
+        ] {
+            assert!(ui_src.contains(expected), "missing {expected:?}");
+        }
+    }
+
+    #[test]
+    fn bright_messages_are_professional() {
+        let msg = bright_no_meters_message();
+        assert!(msg.contains("no gas or electricity meters"));
+        assert!(msg.contains("Hildebrand"));
+        for bad in ["cargo", ".txt", "CSV", "--"] {
+            assert!(!msg.contains(bad), "{bad} in {msg}");
+        }
+        let scrubbed = bright_user_error(
+            "Bright rejected the sign-in. CSV import still works meanwhile.",
+        );
+        assert!(!scrubbed.contains("CSV"), "{scrubbed}");
+        assert!(scrubbed.contains("Nothing was changed."));
+    }
+
+    #[test]
+    fn disconnect_removes_saved_bright_login() {
+        let dir = std::env::temp_dir().join(format!("bm-gui-bright-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bright-login.txt");
+        std::env::set_var("BUILDINGMANAGER_BRIGHT", &path);
+        let creds = BrightCredentials {
+            username: "person@example.invalid".to_string(),
+            password: "not-a-real-password".to_string(),
+        };
+        save_bright(&creds).unwrap();
+        assert!(bright_saved());
+        disconnect_bright().unwrap();
+        assert!(!bright_saved());
+        assert!(!path.exists());
+        // Disconnecting again is still success.
+        disconnect_bright().unwrap();
+        std::env::remove_var("BUILDINGMANAGER_BRIGHT");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

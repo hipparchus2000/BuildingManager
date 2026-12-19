@@ -22,8 +22,10 @@ cargo run -p bm-gui
 Unsigned CI builds for Windows/macOS/Linux are produced by
 `.github/workflows/gui.yml` (signing deferred — SmartScreen/Gatekeeper
 will warn on downloaded artefacts; running from source avoids that).
-Bright login can be saved in the GUI; fetching/fitting still runs via
-`cargo run -p bm-desktop -- --bright` for now. Advisory only.
+Bright is handled entirely in the GUI: connect in onboarding or
+Settings, "Fetch latest data & refit" runs in the background and
+updates the learned house model, and Disconnect removes the saved
+login from the device (with confirmation). Advisory only.
 
 ## Product direction (UK first)
 
