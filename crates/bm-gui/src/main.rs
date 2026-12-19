@@ -410,6 +410,39 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 fn muted(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.label(egui::RichText::new(text.into()).color(MUTED));
 }
+fn page_header(ui: &mut egui::Ui, title: &str, subtitle: String) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.heading(title);
+            muted(ui, subtitle);
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::Frame::none().fill(CARD).stroke(egui::Stroke::new(1.0, BORDER))
+                .rounding(20.0).inner_margin(egui::Margin::symmetric(14.0, 7.0))
+                .show(ui, |ui| ui.label("Advisory only — nothing controls your heating"));
+        });
+    });
+}
+fn hero(ui: &mut egui::Ui, headline: &str, body: &str, big: String, big_label: &str) {
+    egui::Frame::none().fill(TEAL).rounding(18.0).inner_margin(22.0).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_max_width(560.0);
+                ui.label(egui::RichText::new(headline).size(26.0).strong().color(egui::Color32::WHITE));
+                ui.label(egui::RichText::new(body).color(egui::Color32::from_rgb(205, 226, 216)));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new(big).size(40.0).strong().color(AMBER));
+                    ui.label(egui::RichText::new(big_label).color(egui::Color32::WHITE));
+                });
+            });
+        });
+    });
+}
+fn section_title(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(18.0).strong());
+}
 fn logo(ui: &mut egui::Ui, size: f32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -737,73 +770,113 @@ impl App {
     fn rooms_ui(&mut self, ui: &mut egui::Ui) {
         let Some(p) = self.profile.clone() else { return };
         let (model, learning) = self.model_learning(&p);
-        ui.heading("Rooms (assumed split)");
-        ui.label("Room shares/gains/coupling are assumptions you can edit in Settings file/dashboard — not measurements. Whole-house model remains the default for advice.");
+        page_header(ui, "Rooms, room by room",
+            format!("{} · {} · assumed split, not measurements", p.house_type_label(), p.postcode));
         match run_rooms(&p, &model, &self.forecast) {
             Ok(summaries) => {
-                egui::Grid::new("rooms").striped(true).show(ui, |ui| {
-                    for h in ["Room", "Min °C", "Max °C", "End °C", "Hours below setpoint", "Frost risk"] {
-                        ui.strong(h);
-                    }
-                    ui.end_row();
-                    for s in &summaries {
-                        ui.label(&s.name);
-                        ui.label(format!("{:.1}", s.min_c));
-                        ui.label(format!("{:.1}", s.max_c));
-                        ui.label(format!("{:.1}", s.final_c));
-                        ui.label(
-                            s.hours_below_setpoint
-                                .map(|h| format!("{h:.0}"))
-                                .unwrap_or_else(|| "—".to_string()),
-                        );
-                        ui.label(if s.frost_risk { "YES" } else { "no" });
-                        ui.end_row();
-                    }
+                let coldest = summaries.iter().map(|r| r.min_c).fold(f64::MAX, f64::min);
+                let frost = summaries.iter().filter(|r| r.frost_risk).count();
+                hero(ui, "Which rooms run cold?",
+                    "The whole-house model split by assumed room shares, gains and coupling — useful for spotting cold corners, honest that these are assumptions until room sensors say otherwise.",
+                    format!("{coldest:.1}°C"), "coldest room this week (assumed)");
+                ui.columns(2, |cols| {
+                    card(&mut cols[0], |ui| {
+                        section_title(ui, "Room temperatures this week");
+                        muted(ui, "Simulated on the dumb timer, thermostat in the first room.");
+                        egui::Grid::new("rooms").striped(true).spacing([22.0, 8.0]).show(ui, |ui| {
+                            for h in ["Room", "Min", "Max", "End", "Below setpoint"] {
+                                ui.label(egui::RichText::new(h).strong().color(MUTED));
+                            }
+                            ui.end_row();
+                            for r in &summaries {
+                                ui.label(egui::RichText::new(&r.name).strong());
+                                ui.label(format!("{:.1}°C", r.min_c));
+                                ui.label(format!("{:.1}°C", r.max_c));
+                                ui.label(format!("{:.1}°C", r.final_c));
+                                ui.label(r.hours_below_setpoint.map(|h| format!("{h:.0} h")).unwrap_or_else(|| "—".into()));
+                                ui.end_row();
+                            }
+                        });
+                    });
+                    card(&mut cols[1], |ui| {
+                        section_title(ui, "What to watch");
+                        if frost > 0 {
+                            egui::Frame::none().fill(AMBER_SOFT).stroke(egui::Stroke::new(1.0, AMBER))
+                                .rounding(12.0).inner_margin(12.0).show(ui, |ui| {
+                                    ui.label(egui::RichText::new(format!("Frost risk in {frost} room(s)")).strong());
+                                    muted(ui, "Assumed split — check pipes and plants in the coldest rooms on the coldest night.");
+                                });
+                        } else {
+                            egui::Frame::none().fill(BG).rounding(12.0).inner_margin(12.0).show(ui, |ui| {
+                                ui.label(egui::RichText::new("No frost risk this week").strong());
+                                muted(ui, "On the assumed split. Real rooms may differ.");
+                            });
+                        }
+                        for r in &summaries {
+                            egui::Frame::none().fill(BG).rounding(12.0).inner_margin(12.0).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(&r.name).strong().color(TEAL));
+                                    muted(ui, format!("{:.1}–{:.1}°C{}", r.min_c, r.max_c,
+                                        if r.frost_risk { " · frost risk" } else { "" }));
+                                });
+                            });
+                        }
+                    });
                 });
-                ui.label(format!("Whole-house uncertainty ±{:.0}% applies to every room figure.", learning.uncertainty_pct));
+                card(ui, |ui| muted(ui, format!(
+                    "Honest labels: room shares, gains and coupling are assumptions you can edit in the settings file/dashboard — not measurements. Whole-house uncertainty ±{:.0}% applies to every room figure, and whole-house advice remains the default.",
+                    learning.uncertainty_pct)));
             }
-            Err(e) => {
-                ui.colored_label(egui::Color32::RED, e);
-            }
+            Err(e) => { ui.colored_label(egui::Color32::RED, e); }
         }
     }
 
     fn suggestions_ui(&mut self, ui: &mut egui::Ui) {
         let Some(p) = self.profile.clone() else { return };
         let (model, learning) = self.model_learning(&p);
-        ui.heading("Suggestions — bounded, suggestion only");
-        ui.label("Deterministic rules over advisory/alerts/learning/tariff/rooms evidence. No LLM or network decides these; preview records nothing.");
+        page_header(ui, "Suggestions",
+            format!("{} · {} · bounded, suggestion only", p.house_type_label(), p.postcode));
         let outlook = advisory_outlook_with_learning(&p, &model, &self.forecast, &learning);
         let inputs_alert = alert_inputs_from_outlook(&p, &outlook, now_epoch_hours());
         let (alerts, _state) = evaluate_alerts(&p.alerts, &inputs_alert, &AlertState::default());
         let firing: Vec<AlertKind> = alerts.iter().map(|a| a.kind).collect();
         let summaries = run_rooms(&p, &model, &self.forecast).unwrap_or_default();
-        let inputs = suggestion_inputs_from(
-            &p,
-            &outlook,
-            self.learned.as_ref(),
-            &firing,
-            &summaries,
-            None,
-            now_epoch_hours(),
-        );
+        let inputs = suggestion_inputs_from(&p, &outlook, self.learned.as_ref(), &firing, &summaries, None, now_epoch_hours());
         let (suggestions, _entries) = evaluate_suggestions(&inputs, &SuggestionLog::default());
+        hero(ui, "Small changes, with the evidence shown.",
+            "Deterministic rules over advisory, alerts, learning, tariff and rooms. No LLM or network decides these, and previewing records nothing.",
+            format!("{}", suggestions.len()), if suggestions.len() == 1 { "suggestion right now" } else { "suggestions right now" });
         if suggestions.is_empty() {
-            ui.label("No suggestions right now.");
-        }
-        for s in &suggestions {
-            ui.group(|ui| {
-                ui.strong(&s.title);
-                ui.label(&s.body);
-                ui.small(format!("Evidence: {}", s.evidence));
-                ui.small(format!("Uncertainty: {}", s.uncertainty_label));
+            card(ui, |ui| {
+                section_title(ui, "No suggestions right now");
+                muted(ui, "Nothing crosses a rule threshold this week. That is a result, not a gap — check back as the forecast and learning change.");
             });
         }
+        for s in &suggestions {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(AMBER, "●");
+                    ui.label(egui::RichText::new(&s.title).size(18.0).strong());
+                });
+                ui.label(&s.body);
+                egui::Frame::none().fill(BG).rounding(12.0).inner_margin(12.0).show(ui, |ui| {
+                    ui.label(egui::RichText::new("Evidence").strong().color(TEAL));
+                    muted(ui, s.evidence.clone());
+                    ui.label(egui::RichText::new("Uncertainty").strong().color(TEAL));
+                    muted(ui, s.uncertainty_label.clone());
+                });
+            });
+        }
+        card(ui, |ui| muted(ui, "Advisory only — suggestions never control your heating, and ignoring one carries no penalty in the app."));
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Settings");
-        ui.label(format!("Settings file: {}", settings_path()));
+        page_header(ui, "Settings", format!("Saved on this device · {}", settings_path()));
+        hero(ui, "Your house, your numbers.",
+            "Postcode, comfort temperatures and tariff drive every estimate. Edit them from your bill and your own comfort — nothing here is a hidden default.",
+            format!("{:.1}°C", self.draft.comfort_c), "comfort temperature");
+        card(ui, |ui| {
+        section_title(ui, "House and comfort");
         ui.label("Postcode (your own — never a default):");
         ui.text_edit_singleline(&mut self.draft.postcode);
         let d = &mut self.draft;
@@ -828,7 +901,9 @@ impl App {
         ui.add(egui::Slider::new(&mut d.tariff_flat_p, 0.0..=60.0).text("Unit rate p/kWh"));
         ui.add(egui::Slider::new(&mut d.tariff_standing_p, 0.0..=120.0).text("Standing charge p/day"));
         ui.label(&d.tariff_label);
-        ui.separator();
+        });
+        card(ui, |ui| {
+        section_title(ui, "Smart meter (Bright)");
         ui.label(if bright_saved() {
             "Bright login saved on this device (delete buildingmanager-bright.txt to disconnect). Fetch/fit: cargo run -p bm-desktop -- --bright"
         } else {
@@ -838,6 +913,7 @@ impl App {
         ui.text_edit_singleline(&mut self.draft.bright_user);
         ui.label("Bright password:");
         ui.add(egui::TextEdit::singleline(&mut self.draft.bright_pass).password(true));
+        });
         ui.horizontal(|ui| {
             if ui.button("Save settings").clicked() {
                 match self.draft.to_profile(self.profile.as_ref()) {
