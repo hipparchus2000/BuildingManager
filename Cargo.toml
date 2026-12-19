@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/bm-core", "crates/bm-desktop"]
+members = ["crates/bm-core", "crates/bm-desktop", "crates/bm-gui"]
 
 [profile.release]
 opt-level = 3

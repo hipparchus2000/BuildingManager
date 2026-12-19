@@ -2,6 +2,29 @@
 
 BuildingManager is a mathematical/software simulator for intelligent building heating control. Each building learns itself: fit heat-loss (UA) and thermal mass from internal temperatures, half-hourly energy use and outside temperature, with honest uncertainty, then use a deterministic controller with hard safety limits. An LLM may suggest; it never drives the boiler.
 
+## Native GUI (bm-gui)
+
+Proper native app (egui/eframe, real OS window — not a web wrapper)
+for Windows/macOS/Linux, with GUI onboarding wizard (postcode, house,
+walls, heating, people/pets, tariff, optional Bright login, review),
+dashboard (live forecast + 7-day advisory), rooms, supervisor
+suggestions and settings, all over the same `bm-core` and the same
+local settings files as the CLI/web dashboard. Postcode starts empty
+and is typed by the user — never a hardcoded default.
+
+Run it from source:
+
+```
+git pull
+cargo run -p bm-gui
+```
+
+Unsigned CI builds for Windows/macOS/Linux are produced by
+`.github/workflows/gui.yml` (signing deferred — SmartScreen/Gatekeeper
+will warn on downloaded artefacts; running from source avoids that).
+Bright login can be saved in the GUI; fetching/fitting still runs via
+`cargo run -p bm-desktop -- --bright` for now. Advisory only.
+
 ## Product direction (UK first)
 
 Rust desktop app for Windows/Mac/Linux + phone app for iOS and Android,

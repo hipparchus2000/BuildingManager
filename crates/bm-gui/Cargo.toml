@@ -1,0 +1,13 @@
+[package]
+name = "bm-gui"
+version = "0.1.0"
+edition = "2021"
+description = "BuildingManager native desktop GUI (egui) for Windows, macOS and Linux: GUI onboarding wizard + dashboard over bm-core. No web wrapper."
+license = "MIT"
+
+[dependencies]
+bm-core = { path = "../bm-core" }
+# Native window via eframe/glow (OpenGL): one codebase, real OS window
+# on Windows/macOS/Linux, no browser engine. Default features would pull
+# wgpu; glow is the lighter native path and cross-compiles cleanly.
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
