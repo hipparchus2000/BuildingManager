@@ -489,6 +489,8 @@ struct App {
     /// (is_error, lines) shown in the Bright card.
     bright_message: Option<(bool, Vec<String>)>,
     confirm_disconnect: bool,
+    selected_room: usize,
+    room_status: String,
 }
 
 impl App {
@@ -513,6 +515,8 @@ impl App {
             bright_rx: None,
             bright_message: None,
             confirm_disconnect: false,
+            selected_room: 0,
+            room_status: String::new(),
         }
     }
     fn model_learning(&self, p: &HouseProfile) -> (ThermalModel, LearningState) {
@@ -778,26 +782,48 @@ fn logo(ui: &mut egui::Ui, size: f32) {
 }
 fn choice_cards<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, value: &mut T, options: &[(&str, &str, T)]) {
     ui.label(egui::RichText::new(label).strong());
-    ui.horizontal_wrapped(|ui| {
-        for (name, desc, v) in options {
-            let selected = *value == *v;
-            let fill = if selected { AMBER_SOFT } else { CARD };
-            let stroke = if selected { egui::Stroke::new(2.0, AMBER) } else { egui::Stroke::new(1.0, BORDER) };
-            let resp = egui::Frame::none().fill(fill).stroke(stroke).rounding(12.0)
-                .inner_margin(12.0).show(ui, |ui| {
-                    ui.set_width(150.0);
-                    ui.label(egui::RichText::new(*name).strong());
-                    if !desc.is_empty() { muted(ui, *desc); }
-                }).response.interact(egui::Sense::click());
-            if resp.clicked() { *value = *v; }
-        }
-    });
+    // Equal-width grid, fixed height. The old horizontal_wrapped made
+    // each card inherit a horizontal layout, so title/description ran
+    // inline and cards drifted wider/taller across the row.
+    let gap = 10.0;
+    let (cols, card_w) = choice_card_grid(ui.available_width(), options.len(), gap);
+    for row in options.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (name, desc, v) in row {
+                let selected = *value == *v;
+                let fill = if selected { AMBER_SOFT } else { CARD };
+                let stroke = if selected { egui::Stroke::new(2.0, AMBER) } else { egui::Stroke::new(1.0, BORDER) };
+                let resp = ui.allocate_ui_with_layout(
+                    egui::vec2(card_w, 92.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::Frame::none().fill(fill).stroke(stroke).rounding(12.0)
+                            .inner_margin(12.0).show(ui, |ui| {
+                                ui.set_min_size(egui::vec2(card_w - 24.0, 68.0));
+                                ui.set_max_width(card_w - 24.0);
+                                ui.vertical(|ui| {
+                                    ui.label(egui::RichText::new(*name).strong());
+                                    if !desc.is_empty() { muted(ui, *desc); }
+                                });
+                            });
+                    },
+                ).response.interact(egui::Sense::click());
+                if resp.clicked() { *value = *v; }
+            }
+        });
+    }
 }
 
 // ------------------------------------------------------------------ widgets
 
+fn choice_card_grid(avail: f32, count: usize, gap: f32) -> (usize, f32) {
+    let cols = ((avail + gap) / (170.0 + gap)).floor().max(1.0) as usize;
+    let cols = cols.min(count.max(1));
+    (cols, (avail - gap * (cols as f32 - 1.0)) / cols as f32)
+}
 fn choice<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, value: &mut T, options: &[(&str, T)]) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(label);
         for (name, v) in options {
             ui.selectable_value(value, *v, *name);
@@ -1165,6 +1191,58 @@ impl App {
                         }
                     });
                 });
+                // Editable room selection: radio picks the room, sliders
+                // edit its assumed shares/gain, Save normalises shares
+                // to sum to 1 and persists to the local profile.
+                card(ui, |ui| {
+                    section_title(ui, "Edit a room (assumed split)");
+                    muted(ui, "Select a room, adjust its share of the house and radiators, then save. Shares are normalised to add up to 100%.");
+                    if let Some(profile) = self.profile.as_mut() {
+                        if self.selected_room >= profile.rooms.len() { self.selected_room = 0; }
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, room) in profile.rooms.iter().enumerate() {
+                                if ui.radio(self.selected_room == i, &room.name).clicked() {
+                                    self.selected_room = i;
+                                }
+                            }
+                        });
+                        if let Some(room) = profile.rooms.get_mut(self.selected_room) {
+                            ui.horizontal(|ui| {
+                                ui.label("Room name:");
+                                ui.text_edit_singleline(&mut room.name);
+                            });
+                            let mut house_pct = room.house_share * 100.0;
+                            if ui.add(egui::Slider::new(&mut house_pct, 1.0..=80.0).text("Share of house %")).changed() {
+                                room.house_share = house_pct / 100.0;
+                            }
+                            let mut heat_pct = room.heating_share * 100.0;
+                            if ui.add(egui::Slider::new(&mut heat_pct, 0.0..=80.0).text("Share of radiators %")).changed() {
+                                room.heating_share = heat_pct / 100.0;
+                            }
+                            ui.add(egui::Slider::new(&mut room.internal_gain_w, -500.0..=1000.0).text("Internal gain W"));
+                            let mut has_setpoint = room.setpoint_c.is_some();
+                            if ui.checkbox(&mut has_setpoint, "Reporting setpoint").changed() {
+                                room.setpoint_c = if has_setpoint { Some(19.0) } else { None };
+                            }
+                            if let Some(sp) = room.setpoint_c.as_mut() {
+                                ui.add(egui::Slider::new(sp, 10.0..=25.0).text("Setpoint °C"));
+                            }
+                        }
+                        if ui.button("Save room shares").clicked() {
+                            match normalise_room_shares(&profile.rooms) {
+                                Ok(rooms) => {
+                                    profile.rooms = rooms;
+                                    match save_profile(profile) {
+                                        Ok(()) => self.room_status = "Room shares saved.".to_string(),
+                                        Err(e) => self.room_status = e,
+                                    }
+                                }
+                                Err(e) => self.room_status = e,
+                            }
+                        }
+                        if !self.room_status.is_empty() { ui.label(&self.room_status); }
+                    }
+                });
                 card(ui, |ui| muted(ui, format!(
                     "Honest labels: room shares, gains and coupling are assumptions, not measurements. Whole-house uncertainty ±{:.0}% applies to every room figure, and whole-house advice remains the default.",
                     learning.uncertainty_pct)));
@@ -1513,6 +1591,24 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn choice_cards_equal_width_grid() {
+        let (cols, w) = choice_card_grid(1000.0, 5, 10.0);
+        assert_eq!(cols, 5);
+        assert!((w * 5.0 + 40.0 - 1000.0).abs() < 0.01);
+        let (cols, w) = choice_card_grid(400.0, 5, 10.0);
+        assert_eq!(cols, 2);
+        assert!((w - 195.0).abs() < 0.01);
+    }
+    #[test]
+    fn room_editor_shares_normalise() {
+        let mut rooms = sample_room_shares();
+        rooms[0].house_share = 0.9;
+        rooms[0].heating_share = 0.9;
+        let n = normalise_room_shares(&rooms).unwrap();
+        assert!((n.iter().map(|r| r.house_share).sum::<f64>() - 1.0).abs() < 1e-9);
+        assert!((n.iter().map(|r| r.heating_share).sum::<f64>() - 1.0).abs() < 1e-9);
+    }
     #[test]
     fn postcode_starts_empty_never_hardcoded() {
         assert!(Draft::default().postcode.is_empty());
