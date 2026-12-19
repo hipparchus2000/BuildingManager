@@ -1006,7 +1006,9 @@ pub struct Room {
     /// sum to exactly 1; 0 means no radiator / radiator off.
     pub heating_share: f64,
     /// Constant internal gains, W (cooking, occupants, appliances).
-    /// An assumed average, not a measurement.
+    /// An assumed average, not a measurement. May be negative in the
+    /// model (constant heat sink / fitted equivalent correction);
+    /// assumed values a person edits are kept at 0-2000 W.
     pub internal_gain_w: f64,
     /// Reporting reference only: hours below this are summarised.
     /// Never drives heating in this slice.
@@ -1195,7 +1197,11 @@ impl MultiRoomModel {
             if !room.heating_share.is_finite() || room.heating_share < 0.0 {
                 return Err(format!("room '{}' has invalid heating share", room.name));
             }
-            if !room.internal_gain_w.is_finite() || room.internal_gain_w < 0.0 {
+            // Negative gains are allowed in the model: a constant
+            // heat sink (open window, slice-11 fitted equivalent
+            // correction). Assumed gains a person types stay
+            // 0-2000 W via `validate_room_shares`.
+            if !room.internal_gain_w.is_finite() {
                 return Err(format!("room '{}' has invalid internal gains", room.name));
             }
             if let Some(sp) = room.setpoint_c {
@@ -4083,6 +4089,1366 @@ pub fn synthetic_observed_json(now_epoch_minutes: i64) -> String {
             "{{\"timestamp_utc\":\"{}\",\"indoor_c\":{:.1},\"heating_on\":true,\"fuel_kwh_30m\":0.01,\"setpoint_c\":20.0}}",
             format_epoch_minutes(epoch),
             17.0 - 0.3 * i as f64
+        ));
+    }
+    out.push_str("]}\n");
+    out
+}
+
+// ------------------------------------------- per-room series + fit (11)
+//
+// Slice 11: per-room temperature series ingestion and an honestly
+// gated fit/report stage — the "Later: per-room parameter fitting"
+// item, in the slice-8a pattern (documented export format, no vendor
+// account, credential, hardware or control). Slices 9a/9b/10 made the
+// room split visible and editable, but every number stayed an
+// assumption; this slice is how measured per-room series start to
+// check those assumptions. It never applies a correction by itself:
+// the whole-house model remains the default for advice and alerts,
+// and a suggested correction is reported for the user to judge (and,
+// if they believe it, type into the dashboard gains themselves).
+//
+// Canonical CSV (header row required, `#` comment lines allowed, any
+// cadence, blank = gap/unknown, never zero), one row per reading:
+//
+//   timestamp_utc,room,temp_c,t_out_c,heating_w
+//   2026-12-18T18:00:00+00:00,Kitchen,19.4,4.2,3200
+//
+// - `timestamp_utc`: ISO 8601 with offset/`Z` (naive = UTC, as the
+//   other imports), or epoch seconds/milliseconds. Aliases accepted.
+// - `room`: room name or id, matched to the model's rooms ignoring
+//   case/punctuation ("bedroom_1" matches "Bedroom 1"). Unmatched
+//   rooms are reported, never silently dropped or guessed into a room.
+// - `temp_c`: °C, plausible range -10..40 (Fahrenheit-looking values
+//   are dropped and counted, as in the other temperature imports).
+// - `t_out_c`, `heating_w` (or `heating_on`): optional context —
+//   outside temperature and total heating output at that time. They
+//   may repeat on every room's row or appear on context-only rows
+//   (blank room/temp); same-timestamp values merge. Without context
+//   the import still reports coverage, but no prediction can be
+//   compared and no correction is fitted: the report says so.
+// - Duplicates (same room, same timestamp) merge, later row wins,
+//   and are counted.
+//
+// JSON is the same fields: an array of objects, an object with an
+// `observations`/`points` array, or newline-delimited objects.
+//
+// Coverage is reported per room (span, median cadence, coverage of
+// the expected readings at that cadence and of half-hour slots, gap
+// count/longest gap). Nothing is interpolated across gaps: observed
+// readings are averaged into the half-hour slot they fall in for
+// comparison, and a slot with no reading simply does not compare.
+//
+// Fit/report: the assumed multi-room model is simulated over the
+// context (continuous segments only; a context gap over 90 min ends
+// a segment and the next starts from the readings again — the first
+// 6 h of each segment are excluded from comparison while the initial
+// state settles). Residuals (observed − predicted) per room: bias
+// and RMSE. Only where coverage/duration/context gates are met is a
+// bounded correction estimated: an equivalent constant internal-gain
+// correction per room, searched within ±500 W (coordinate search
+// iterated to convergence, because rooms are coupled), with an approximate
+// profile interval. "Equivalent" matters: a constant-gain correction
+// also absorbs a sensor offset, a radiator-share error or a UA-share
+// error — it says how much steady heat would explain the room, not
+// which assumption is wrong. Where gates are not met the report says
+// "not enough data to fit" with the reasons; assumed splits are
+// never presented as measured.
+
+/// One room's measured temperature series, sorted by time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomTempSeries {
+    /// Room name/id as first written in the export.
+    pub room: String,
+    /// (epoch minutes UTC, °C), sorted, duplicates merged.
+    pub points: Vec<(i64, f64)>,
+}
+
+/// Outside/heating context at one timestamp (merged across rows).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoomContextPoint {
+    pub epoch_minutes: i64,
+    pub t_out_c: Option<f64>,
+    pub heating_w: Option<f64>,
+    pub heating_on: Option<bool>,
+}
+
+/// A parsed per-room temperature export, with the same honesty
+/// bookkeeping as the other imports: dropped rows/fields are counted
+/// and warned about, never silently swallowed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomSeriesImport {
+    pub series: Vec<RoomTempSeries>,
+    /// Context points (outside/heating), sorted, merged by timestamp.
+    pub context: Vec<RoomContextPoint>,
+    pub total_rows: usize,
+    pub blank_rows: usize,
+    pub duplicate_rows: usize,
+    pub skipped_rows: usize,
+    pub warnings: Vec<String>,
+    /// "CSV" or "JSON".
+    pub source_format: String,
+}
+
+impl RoomSeriesImport {
+    pub fn summary_line(&self) -> String {
+        let points: usize = self.series.iter().map(|s| s.points.len()).sum();
+        format!(
+            "{} rows in file, {} rooms, {} usable readings, {} blank (gaps), {} duplicates merged, {} skipped as corrupt, {} context points",
+            self.total_rows,
+            self.series.len(),
+            points,
+            self.blank_rows,
+            self.duplicate_rows,
+            self.skipped_rows,
+            self.context.len()
+        )
+    }
+
+    /// Per-room coverage, in series order. See `RoomCoverage`.
+    pub fn coverage(&self) -> Vec<RoomCoverage> {
+        self.series.iter().map(room_coverage).collect()
+    }
+}
+
+/// What one room's series actually covers. Coverage is stated two
+/// ways so a sparse-but-regular sensor cannot look complete: of the
+/// readings expected at its own median cadence, and of the half-hour
+/// slots in its span. Gaps are deltas over twice the median cadence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomCoverage {
+    pub room: String,
+    pub points: usize,
+    pub first_epoch_minutes: Option<i64>,
+    pub last_epoch_minutes: Option<i64>,
+    pub span_days: f64,
+    pub median_cadence_minutes: Option<f64>,
+    pub coverage_pct: f64,
+    pub half_hour_coverage_pct: f64,
+    pub gap_count: usize,
+    pub longest_gap_hours: f64,
+}
+
+fn room_coverage(series: &RoomTempSeries) -> RoomCoverage {
+    let points = &series.points;
+    let (first, last) = match (points.first(), points.last()) {
+        (Some(f), Some(l)) => (Some(f.0), Some(l.0)),
+        _ => (None, None),
+    };
+    let span_min = match (first, last) {
+        (Some(f), Some(l)) => (l - f) as f64,
+        _ => 0.0,
+    };
+    let mut deltas: Vec<f64> = points
+        .windows(2)
+        .map(|w| (w[1].0 - w[0].0) as f64)
+        .filter(|d| *d > 0.0)
+        .collect();
+    deltas.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = if deltas.is_empty() {
+        None
+    } else if deltas.len() % 2 == 1 {
+        Some(deltas[deltas.len() / 2])
+    } else {
+        Some((deltas[deltas.len() / 2 - 1] + deltas[deltas.len() / 2]) / 2.0)
+    };
+    let coverage_pct = match median {
+        Some(cadence) if cadence > 0.0 => {
+            let expected = (span_min / cadence).floor() + 1.0;
+            (100.0 * points.len() as f64 / expected).min(100.0)
+        }
+        _ => 0.0,
+    };
+    let half_hour_coverage_pct = if span_min > 0.0 {
+        let slots = (span_min / 30.0).floor() + 1.0;
+        let filled: std::collections::HashSet<i64> =
+            points.iter().map(|p| p.0.div_euclid(30)).collect();
+        (100.0 * filled.len() as f64 / slots).min(100.0)
+    } else if points.is_empty() {
+        0.0
+    } else {
+        100.0
+    };
+    let (gap_count, longest_gap_hours) = match median {
+        Some(cadence) => {
+            let gaps: Vec<f64> = deltas
+                .iter()
+                .copied()
+                .filter(|d| *d > 2.0 * cadence)
+                .collect();
+            (gaps.len(), gaps.iter().copied().fold(0.0, f64::max) / 60.0)
+        }
+        None => (0, 0.0),
+    };
+    RoomCoverage {
+        room: series.room.clone(),
+        points: points.len(),
+        first_epoch_minutes: first,
+        last_epoch_minutes: last,
+        span_days: span_min / 1440.0,
+        median_cadence_minutes: median,
+        coverage_pct,
+        half_hour_coverage_pct,
+        gap_count,
+        longest_gap_hours,
+    }
+}
+
+/// Room-name matching key: case and punctuation ignored, so an export
+/// saying `bedroom_1` or `BEDROOM-1` matches the model's "Bedroom 1".
+fn norm_room_name(name: &str) -> String {
+    name.to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+/// Raw row before grouping/merging.
+struct RawRoomRow {
+    epoch_minutes: i64,
+    room: Option<String>,
+    temp_c: Option<f64>,
+    t_out_c: Option<f64>,
+    heating_w: Option<f64>,
+    heating_on: Option<bool>,
+}
+
+fn finish_room_series_import(
+    rows: Vec<RawRoomRow>,
+    total_rows: usize,
+    blank_rows: usize,
+    skipped_rows: usize,
+    mut warnings: Vec<String>,
+    source_format: &str,
+) -> Result<RoomSeriesImport, String> {
+    // Group readings by normalised room name, keeping first-seen order
+    // and casing; duplicates (same room+timestamp) merge, later wins.
+    let mut order: Vec<String> = Vec::new();
+    let mut by_room: std::collections::HashMap<String, RoomTempSeries> =
+        std::collections::HashMap::new();
+    let mut duplicate_rows = 0usize;
+    let mut context_by_epoch: std::collections::BTreeMap<i64, RoomContextPoint> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        if row.t_out_c.is_some() || row.heating_w.is_some() || row.heating_on.is_some() {
+            let entry = context_by_epoch
+                .entry(row.epoch_minutes)
+                .or_insert(RoomContextPoint {
+                    epoch_minutes: row.epoch_minutes,
+                    t_out_c: None,
+                    heating_w: None,
+                    heating_on: None,
+                });
+            if row.t_out_c.is_some() {
+                entry.t_out_c = row.t_out_c;
+            }
+            if row.heating_w.is_some() {
+                entry.heating_w = row.heating_w;
+            }
+            if row.heating_on.is_some() {
+                entry.heating_on = row.heating_on;
+            }
+        }
+        if let (Some(room), Some(temp)) = (row.room, row.temp_c) {
+            let key = norm_room_name(&room);
+            if !by_room.contains_key(&key) {
+                order.push(key.clone());
+                by_room.insert(
+                    key.clone(),
+                    RoomTempSeries {
+                        room: room.clone(),
+                        points: Vec::new(),
+                    },
+                );
+            }
+            by_room
+                .get_mut(&key)
+                .unwrap()
+                .points
+                .push((row.epoch_minutes, temp));
+        }
+    }
+    let mut series = Vec::new();
+    for key in order {
+        let mut s = by_room.remove(&key).unwrap();
+        s.points.sort_by_key(|p| p.0);
+        let before = s.points.len();
+        s.points.dedup_by(|b, a| {
+            // dedup_by passes (later, earlier); keep the later reading.
+            if a.0 == b.0 {
+                *a = *b;
+                true
+            } else {
+                false
+            }
+        });
+        duplicate_rows += before - s.points.len();
+        series.push(s);
+    }
+    if series.is_empty() {
+        return Err(format!(
+            "no usable room-temperature readings ({total_rows} data rows, {blank_rows} blank, {skipped_rows} skipped) — expected timestamp_utc,room,temp_c (CSV) or the same fields as JSON objects"
+        ));
+    }
+    if context_by_epoch.is_empty() {
+        warnings.push(
+            "no t_out_c/heating context in the export: coverage is reported, but predictions cannot be compared and no correction can be fitted without outside temperature and heating output"
+                .to_string(),
+        );
+    }
+    Ok(RoomSeriesImport {
+        series,
+        context: context_by_epoch.into_values().collect(),
+        total_rows,
+        blank_rows,
+        duplicate_rows,
+        skipped_rows,
+        warnings,
+        source_format: source_format.to_string(),
+    })
+}
+
+/// Validate one row's fields. Returns the raw row, or None when the
+/// row carries nothing usable (caller counts blank vs skipped).
+#[allow(clippy::too_many_arguments)]
+fn room_series_row(
+    epoch_minutes: i64,
+    room: Option<String>,
+    temp: Option<f64>,
+    t_out: Option<f64>,
+    heating_w: Option<f64>,
+    heating_raw: Option<&str>,
+    invalid_fields: &mut usize,
+    fahrenheit_like: &mut usize,
+) -> Option<RawRoomRow> {
+    let room = room
+        .map(|r| r.trim().trim_matches('"').trim().to_string())
+        .filter(|r| !r.is_empty());
+    let temp_c = match temp {
+        Some(t) if (-10.0..=40.0).contains(&t) => Some(t),
+        Some(t) => {
+            if (41.0..=110.0).contains(&t) {
+                *fahrenheit_like += 1;
+            }
+            *invalid_fields += 1;
+            None
+        }
+        None => None,
+    };
+    let t_out_c = match t_out {
+        Some(t) if (-30.0..=45.0).contains(&t) => Some(t),
+        Some(_) => {
+            *invalid_fields += 1;
+            None
+        }
+        None => None,
+    };
+    let heating_w = match heating_w {
+        Some(w) if (0.0..=60_000.0).contains(&w) => Some(w),
+        Some(_) => {
+            *invalid_fields += 1;
+            None
+        }
+        None => None,
+    };
+    let heating_on = match heating_raw {
+        Some(s) if !s.trim().is_empty() => match parse_heating_value(s) {
+            Some(v) => Some(v),
+            None => {
+                *invalid_fields += 1;
+                None
+            }
+        },
+        _ => None,
+    };
+    let has_context = t_out_c.is_some() || heating_w.is_some() || heating_on.is_some();
+    if !(room.is_some() && temp_c.is_some()) && !has_context {
+        return None;
+    }
+    Some(RawRoomRow {
+        epoch_minutes,
+        // A temperature without a room cannot be used; context can.
+        room: if temp_c.is_some() { room } else { None },
+        temp_c,
+        t_out_c,
+        heating_w,
+        heating_on,
+    })
+}
+
+fn room_series_warnings(invalid_fields: usize, fahrenheit_like: usize) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if fahrenheit_like >= 3 {
+        warnings.push(format!(
+            "{fahrenheit_like} room readings look like Fahrenheit (41-110) and were dropped — export in °C (temp_c)"
+        ));
+    }
+    if invalid_fields > 0 {
+        warnings.push(format!(
+            "{invalid_fields} implausible/invalid field values were dropped (the row was kept if another field was usable)"
+        ));
+    }
+    warnings
+}
+
+/// Parse a per-room temperature CSV export (see the module comment
+/// for the canonical shape and aliases). Read-only: this never
+/// controls anything; it only checks the assumed room split.
+pub fn parse_room_series_csv(text: &str) -> Result<RoomSeriesImport, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
+    let header_line = lines
+        .next()
+        .ok_or_else(|| "the per-room temperature CSV is empty".to_string())?;
+    let headers: Vec<String> = csv_fields(header_line)
+        .iter()
+        .map(|h| norm_header(h))
+        .collect();
+    let ts_col = find_col(
+        &headers,
+        &[
+            "timestamputc",
+            "timestamp",
+            "datetime",
+            "start",
+            "date",
+            "time",
+            "ts",
+        ],
+    )
+    .ok_or_else(|| {
+        "no timestamp column in the per-room CSV — expected timestamp_utc,room,temp_c".to_string()
+    })?;
+    let room_col = find_col(
+        &headers,
+        &[
+            "room",
+            "roomname",
+            "roomid",
+            "sensor",
+            "sensorname",
+            "sensorid",
+            "zone",
+            "zonename",
+            "location",
+        ],
+    )
+    .ok_or_else(|| {
+        "no room column in the per-room CSV — expected timestamp_utc,room,temp_c".to_string()
+    })?;
+    let temp_col = find_col(
+        &headers,
+        &[
+            "tempc",
+            "temperaturec",
+            "roomtempc",
+            "roomtemperaturec",
+            "indoortempc",
+            "indoortemperaturec",
+            "currenttemperaturec",
+            "ambienttempc",
+            "tinc",
+            "temperature",
+        ],
+    )
+    .ok_or_else(|| {
+        "no temp_c column in the per-room CSV — expected timestamp_utc,room,temp_c".to_string()
+    })?;
+    let tout_col = find_col(
+        &headers,
+        &[
+            "toutc",
+            "tout",
+            "outsidetempc",
+            "outdoortempc",
+            "outdoortemperaturec",
+            "outsidetemperaturec",
+            "externaltempc",
+        ],
+    );
+    let heating_w_col = find_col(
+        &headers,
+        &[
+            "heatingw",
+            "heatingwatts",
+            "heatw",
+            "boilerw",
+            "heatingpowerw",
+        ],
+    );
+    let heating_on_col = find_col(
+        &headers,
+        &[
+            "heatingon",
+            "heating",
+            "callingforheat",
+            "demand",
+            "boileron",
+        ],
+    );
+
+    let (mut total, mut blank, mut skipped) = (0usize, 0usize, 0usize);
+    let (mut invalid_fields, mut fahrenheit_like) = (0usize, 0usize);
+    let mut rows = Vec::new();
+    for line in lines {
+        total += 1;
+        let f = csv_fields(line);
+        let get = |col: Option<usize>| col.and_then(|c| f.get(c));
+        let Some(epoch) = f.get(ts_col).and_then(|t| parse_observed_timestamp(t)) else {
+            skipped += 1;
+            continue;
+        };
+        let temp = parse_opt_number(get(Some(temp_col)));
+        let room_raw = get(Some(room_col)).cloned();
+        let has_context_value = [get(tout_col), get(heating_w_col), get(heating_on_col)]
+            .iter()
+            .any(|v| v.map_or(false, |s| !s.trim().is_empty()));
+        if temp.is_none() {
+            blank += 1; // a gap in the export: unknown, not zero
+            if !has_context_value {
+                continue;
+            }
+            // else fall through: the row still carries context
+        }
+        if temp.is_some() && room_raw.as_deref().map_or(true, |r| r.trim().is_empty()) {
+            if !has_context_value {
+                skipped += 1; // a temperature with no room is unusable
+                continue;
+            }
+        }
+        match room_series_row(
+            epoch,
+            room_raw,
+            temp,
+            parse_opt_number(get(tout_col)),
+            parse_opt_number(get(heating_w_col)),
+            get(heating_on_col).map(|s| s.as_str()),
+            &mut invalid_fields,
+            &mut fahrenheit_like,
+        ) {
+            Some(r) => rows.push(r),
+            None => skipped += 1,
+        }
+    }
+    finish_room_series_import(
+        rows,
+        total,
+        blank,
+        skipped,
+        room_series_warnings(invalid_fields, fahrenheit_like),
+        "CSV",
+    )
+}
+
+/// Parse a per-room temperature JSON export: array of objects, an
+/// object with an `observations`/`points` array, or newline-delimited
+/// objects, using the same field names as the CSV shape.
+pub fn parse_room_series_json(text: &str) -> Result<RoomSeriesImport, String> {
+    let objects = json_leaf_objects(text);
+    if objects.is_empty() {
+        return Err(
+            "no JSON objects found in the per-room file — expected [{\"timestamp_utc\":…,\"room\":\"Kitchen\",\"temp_c\":…}]"
+                .to_string(),
+        );
+    }
+    let (mut total, mut blank, mut skipped) = (0usize, 0usize, 0usize);
+    let (mut invalid_fields, mut fahrenheit_like) = (0usize, 0usize);
+    let mut rows = Vec::new();
+    for obj in &objects {
+        let ts = json_field(
+            obj,
+            &[
+                "timestamp_utc",
+                "timestamp",
+                "datetime",
+                "start",
+                "date",
+                "time",
+                "ts",
+            ],
+        );
+        // A leaf object with no timestamp at all (e.g. metadata) is
+        // not a reading row; only count objects that claim to be one.
+        let Some(ts) = ts else { continue };
+        total += 1;
+        let Some(epoch) = parse_observed_timestamp(&ts) else {
+            skipped += 1;
+            continue;
+        };
+        let num = |keys: &[&str]| {
+            json_field(obj, keys).and_then(|v| {
+                if v.eq_ignore_ascii_case("null") {
+                    None
+                } else {
+                    v.parse::<f64>().ok().filter(|x| x.is_finite())
+                }
+            })
+        };
+        let room = json_field(
+            obj,
+            &[
+                "room",
+                "room_name",
+                "room_id",
+                "sensor",
+                "sensor_name",
+                "sensor_id",
+                "zone",
+                "zone_name",
+                "location",
+            ],
+        );
+        let temp = num(&[
+            "temp_c",
+            "temperature_c",
+            "room_temp_c",
+            "room_temperature_c",
+            "indoor_temp_c",
+            "indoor_temperature_c",
+            "current_temperature_c",
+            "ambient_temp_c",
+            "t_in_c",
+            "temperature",
+        ]);
+        let t_out = num(&[
+            "t_out_c",
+            "t_out",
+            "outside_temp_c",
+            "outdoor_temp_c",
+            "outdoor_temperature_c",
+            "outside_temperature_c",
+            "external_temp_c",
+        ]);
+        let heating_w = num(&[
+            "heating_w",
+            "heating_watts",
+            "heat_w",
+            "boiler_w",
+            "heating_power_w",
+        ]);
+        let heating_on = json_field(
+            obj,
+            &[
+                "heating_on",
+                "heating",
+                "calling_for_heat",
+                "demand",
+                "boiler_on",
+            ],
+        );
+        if temp.is_none() {
+            blank += 1; // a gap in the export: unknown, not zero
+            if t_out.is_none() && heating_w.is_none() && heating_on.is_none() {
+                continue;
+            }
+        }
+        match room_series_row(
+            epoch,
+            room,
+            temp,
+            t_out,
+            heating_w,
+            heating_on.as_deref(),
+            &mut invalid_fields,
+            &mut fahrenheit_like,
+        ) {
+            Some(r) => rows.push(r),
+            None => skipped += 1,
+        }
+    }
+    if total == 0 {
+        return Err(
+            "no reading objects (with a timestamp) found in the JSON — expected [{\"timestamp_utc\":…,\"room\":\"Kitchen\",\"temp_c\":…}]"
+                .to_string(),
+        );
+    }
+    finish_room_series_import(
+        rows,
+        total,
+        blank,
+        skipped,
+        room_series_warnings(invalid_fields, fahrenheit_like),
+        "JSON",
+    )
+}
+
+/// Parse a per-room export in either shape, chosen by its first
+/// non-whitespace character (`{`/`[` = JSON, otherwise CSV).
+pub fn parse_room_series(text: &str) -> Result<RoomSeriesImport, String> {
+    match text.trim_start().chars().next() {
+        Some('{') | Some('[') => parse_room_series_json(text),
+        _ => parse_room_series_csv(text),
+    }
+}
+
+/// Largest equivalent-gain correction the fit will suggest, W. A
+/// room needing more than this steady heat to explain it has a wrong
+/// assumption somewhere bigger (radiator share, sensor placement) —
+/// the estimate clamps at the bound and says so, never extrapolates.
+pub const MAX_ROOM_GAIN_CORRECTION_W: f64 = 500.0;
+
+/// One room's fit/report outcome. `correction_w` is `Some` only when
+/// every gate passed; otherwise `reasons` says why not, in plain
+/// English. Residuals are descriptive whenever enough compared
+/// points exist, gates or not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomFitAssessment {
+    /// Room name/id as written in the export.
+    pub room: String,
+    /// The model room it matched, if any.
+    pub matched_room: Option<String>,
+    pub coverage: RoomCoverage,
+    /// Half-hour slots actually compared with a prediction.
+    pub compared_points: usize,
+    /// Mean (observed − predicted), °C.
+    pub bias_c: Option<f64>,
+    pub rmse_c: Option<f64>,
+    /// Bounded equivalent constant-gain correction, W (positive =
+    /// the room behaves as if it receives this much more steady heat
+    /// than the assumed gains/radiator share give it).
+    pub correction_w: Option<f64>,
+    /// Approximate profile interval for the correction, W.
+    pub correction_interval_w: Option<(f64, f64)>,
+    pub corrected_bias_c: Option<f64>,
+    pub corrected_rmse_c: Option<f64>,
+    pub correction_at_bound: bool,
+    /// Why no correction was fitted (empty when one was).
+    pub reasons: Vec<String>,
+}
+
+/// The whole fit/report outcome, with plain-English summary lines.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomSeriesReport {
+    pub rooms: Vec<RoomFitAssessment>,
+    pub context_points: usize,
+    pub context_span_days: f64,
+    pub notes: Vec<String>,
+}
+
+impl RoomSeriesReport {
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for r in &self.rooms {
+            let c = &r.coverage;
+            let cadence = c
+                .median_cadence_minutes
+                .map(|m| {
+                    if m >= 90.0 {
+                        format!("{:.1} h", m / 60.0)
+                    } else {
+                        format!("{m:.0} min")
+                    }
+                })
+                .unwrap_or_else(|| "—".to_string());
+            lines.push(format!(
+                "{}: {} readings over {:.1} days, median cadence {}, coverage {:.0}% of expected ({:.0}% of half-hours), {} gaps (longest {:.1} h).",
+                r.room,
+                c.points,
+                c.span_days,
+                cadence,
+                c.coverage_pct,
+                c.half_hour_coverage_pct,
+                c.gap_count,
+                c.longest_gap_hours
+            ));
+            match (&r.matched_room, r.bias_c, r.rmse_c) {
+                (Some(matched), Some(bias), Some(rmse)) => lines.push(format!(
+                    "  vs assumed model ({matched}): bias {bias:+.2} °C, RMSE {rmse:.2} °C over {} compared half-hours (observed − predicted).",
+                    r.compared_points
+                )),
+                (Some(_), _, _) => lines.push(
+                    "  matched to a model room, but too few compared half-hours for residuals."
+                        .to_string(),
+                ),
+                (None, _, _) => lines.push(
+                    "  does not match any room in the assumed split — check the room name; it is reported, not guessed into a room."
+                        .to_string(),
+                ),
+            }
+            if let (Some(corr), Some((lo, hi))) = (r.correction_w, r.correction_interval_w) {
+                lines.push(format!(
+                    "  fitted equivalent gain correction {corr:+.0} W (approx. interval {lo:+.0} to {hi:+.0} W{}); with it, bias {:+.2} °C, RMSE {:.2} °C. Not applied — see notes.",
+                    if r.correction_at_bound {
+                        ", at the ±500 W bound: a bigger assumption is likely wrong"
+                    } else {
+                        ""
+                    },
+                    r.corrected_bias_c.unwrap_or(f64::NAN),
+                    r.corrected_rmse_c.unwrap_or(f64::NAN)
+                ));
+            } else if !r.reasons.is_empty() {
+                lines.push(format!(
+                    "  not enough data to fit a correction: {}.",
+                    r.reasons.join("; ")
+                ));
+            }
+        }
+        for note in &self.notes {
+            lines.push(note.clone());
+        }
+        lines
+    }
+}
+
+/// Observed readings averaged into half-hour slots: slot start epoch
+/// minutes → mean °C. No interpolation: empty slots are absent.
+fn half_hour_slots(points: &[(i64, f64)]) -> std::collections::BTreeMap<i64, f64> {
+    let mut sums: std::collections::BTreeMap<i64, (f64, usize)> = std::collections::BTreeMap::new();
+    for (epoch, temp) in points {
+        let slot = epoch.div_euclid(30) * 30;
+        let entry = sums.entry(slot).or_insert((0.0, 0));
+        entry.0 += temp;
+        entry.1 += 1;
+    }
+    sums.into_iter()
+        .map(|(slot, (sum, n))| (slot, sum / n as f64))
+        .collect()
+}
+
+/// Simulate `model` over the usable context and return, per model
+/// room, the compared residuals (observed slot − predicted at slot
+/// start), plus the compared context (t_out, heating_w) per slot.
+/// Segments split on context gaps over 90 min; each segment starts
+/// from the observed slots (18 °C where a room has no reading near
+/// the start) and its first 6 h are excluded from comparison.
+#[allow(clippy::type_complexity)]
+fn room_residuals(
+    model: &MultiRoomModel,
+    slots_by_model_room: &[Option<std::collections::BTreeMap<i64, f64>>],
+    usable_context: &[(i64, f64, f64)], // (epoch, t_out_c, heating_w)
+) -> (Vec<Vec<f64>>, Vec<(f64, f64)>) {
+    let n_rooms = model.rooms.len();
+    let mut residuals: Vec<Vec<f64>> = vec![Vec::new(); n_rooms];
+    let mut compared_context: Vec<(f64, f64)> = Vec::new();
+    if usable_context.is_empty() {
+        return (residuals, compared_context);
+    }
+    // Split into continuous segments (context gap > 90 min breaks).
+    let mut segments: Vec<&[(i64, f64, f64)]> = Vec::new();
+    let mut start = 0usize;
+    for i in 1..usable_context.len() {
+        if usable_context[i].0 - usable_context[i - 1].0 > 90 {
+            segments.push(&usable_context[start..i]);
+            start = i;
+        }
+    }
+    segments.push(&usable_context[start..]);
+
+    for segment in segments {
+        let seg_start = segment[0].0.div_euclid(30) * 30;
+        let seg_end = segment[segment.len() - 1].0.div_euclid(30) * 30;
+        if seg_end <= seg_start {
+            continue;
+        }
+        let initial: Vec<f64> = (0..n_rooms)
+            .map(|r| {
+                slots_by_model_room[r]
+                    .as_ref()
+                    .and_then(|slots| {
+                        slots
+                            .range(seg_start - 120..=seg_start + 120)
+                            .min_by_key(|(slot, _)| (*slot - seg_start).abs())
+                            .map(|(_, t)| *t)
+                    })
+                    .unwrap_or(18.0)
+            })
+            .collect();
+        // Context held per half-hour slot; one simulate() for the
+        // segment (its internal sub-stepping keeps Euler stable).
+        let slot_count = ((seg_end - seg_start) / 30 + 1) as usize;
+        let mut outdoor = Vec::with_capacity(slot_count);
+        let mut heating = Vec::with_capacity(slot_count);
+        let mut ctx_idx = 0usize;
+        for k in 0..slot_count {
+            let slot = seg_start + k as i64 * 30;
+            while ctx_idx + 1 < segment.len() && segment[ctx_idx + 1].0 <= slot {
+                ctx_idx += 1;
+            }
+            outdoor.push(segment[ctx_idx].1);
+            heating.push(segment[ctx_idx].2);
+        }
+        let Ok(sim) = model.simulate(
+            &initial,
+            &outdoor[..slot_count - 1],
+            &heating[..slot_count - 1],
+            0.5,
+        ) else {
+            continue;
+        };
+        for k in 0..slot_count {
+            let slot = seg_start + k as i64 * 30;
+            if slot < seg_start + 360 {
+                continue;
+            }
+            let mut any_compared = false;
+            for r in 0..n_rooms {
+                if let Some(observed) = slots_by_model_room[r].as_ref().and_then(|s| s.get(&slot)) {
+                    residuals[r].push(observed - sim.temps_c[k][r]);
+                    any_compared = true;
+                }
+            }
+            if any_compared {
+                compared_context.push((outdoor[k], heating[k]));
+            }
+        }
+    }
+    (residuals, compared_context)
+}
+
+fn bias_rmse(residuals: &[f64]) -> Option<(f64, f64)> {
+    if residuals.is_empty() {
+        return None;
+    }
+    let n = residuals.len() as f64;
+    let bias = residuals.iter().sum::<f64>() / n;
+    let rmse = (residuals.iter().map(|r| r * r).sum::<f64>() / n).sqrt();
+    Some((bias, rmse))
+}
+
+/// Assess a per-room import against the assumed multi-room model:
+/// coverage, residuals, and — only where the gates are met — a
+/// bounded equivalent-gain correction per room with an approximate
+/// interval. `assumed_heating_w` is the total heating output taken
+/// for context rows that say only `heating_on` (the heating system's
+/// typical output); rows with `heating_w` use it directly. Advisory
+/// only: nothing is applied, saved or switched.
+pub fn assess_room_series(
+    import: &RoomSeriesImport,
+    model: &MultiRoomModel,
+    assumed_heating_w: f64,
+) -> RoomSeriesReport {
+    let mut notes = Vec::new();
+    let usable_context: Vec<(i64, f64, f64)> = import
+        .context
+        .iter()
+        .filter_map(|c| {
+            let t_out = c.t_out_c?;
+            let heating_w = match (c.heating_w, c.heating_on) {
+                (Some(w), _) => w,
+                (None, Some(true)) => assumed_heating_w.max(0.0),
+                (None, Some(false)) => 0.0,
+                (None, None) => return None,
+            };
+            Some((c.epoch_minutes, t_out, heating_w))
+        })
+        .collect();
+    let context_span_days = match (usable_context.first(), usable_context.last()) {
+        (Some(f), Some(l)) => (l.0 - f.0) as f64 / 1440.0,
+        _ => 0.0,
+    };
+    if usable_context.is_empty() {
+        notes.push(
+            "No usable outside/heating context (t_out_c plus heating_w or heating_on), so predictions cannot be compared and no correction is fitted — coverage only. Assumed room splits remain assumptions."
+                .to_string(),
+        );
+    } else if import
+        .context
+        .iter()
+        .any(|c| c.heating_w.is_none() && c.heating_on == Some(true))
+    {
+        notes.push(format!(
+            "Context rows saying only heating_on were taken as {assumed_heating_w:.0} W total heating output (the heating system's typical output) — heating_w in the export would be better evidence."
+        ));
+    }
+
+    // Match series to model rooms by normalised name (first match
+    // wins; a second series matching the same room is reported).
+    let model_keys: Vec<String> = model
+        .rooms
+        .iter()
+        .map(|r| norm_room_name(&r.name))
+        .collect();
+    let mut matched_idx: Vec<Option<usize>> = Vec::new();
+    let mut claimed = vec![false; model.rooms.len()];
+    for s in &import.series {
+        let key = norm_room_name(&s.room);
+        let idx = model_keys
+            .iter()
+            .position(|k| *k == key)
+            .filter(|i| !claimed[*i]);
+        if let Some(i) = idx {
+            claimed[i] = true;
+        }
+        matched_idx.push(idx);
+    }
+    let mut slots_by_model_room: Vec<Option<std::collections::BTreeMap<i64, f64>>> =
+        vec![None; model.rooms.len()];
+    for (s, idx) in import.series.iter().zip(&matched_idx) {
+        if let Some(i) = idx {
+            slots_by_model_room[*i] = Some(half_hour_slots(&s.points));
+        }
+    }
+
+    let (residuals, compared_context) =
+        room_residuals(model, &slots_by_model_room, &usable_context);
+    let t_out_range = if compared_context.is_empty() {
+        0.0
+    } else {
+        let lo = compared_context
+            .iter()
+            .map(|c| c.0)
+            .fold(f64::INFINITY, f64::min);
+        let hi = compared_context
+            .iter()
+            .map(|c| c.0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        hi - lo
+    };
+    let heating_on_fraction = if compared_context.is_empty() {
+        0.0
+    } else {
+        compared_context.iter().filter(|c| c.1 > 100.0).count() as f64
+            / compared_context.len() as f64
+    };
+
+    // Gates first, so the correction search only runs where earned.
+    let coverages = import.coverage();
+    let mut assessments: Vec<RoomFitAssessment> = Vec::new();
+    let mut fittable: Vec<bool> = vec![false; model.rooms.len()];
+    for (s, (coverage, idx)) in import
+        .series
+        .iter()
+        .zip(coverages.into_iter().zip(&matched_idx))
+    {
+        let mut reasons = Vec::new();
+        let (compared_points, bias_c, rmse_c) = match idx {
+            Some(i) => {
+                let r = &residuals[*i];
+                let (bias, rmse) = match bias_rmse(r) {
+                    Some((b, rm)) if r.len() >= 10 => (Some(b), Some(rm)),
+                    _ => (None, None),
+                };
+                (r.len(), bias, rmse)
+            }
+            None => (0, None, None),
+        };
+        match idx {
+            None => reasons.push(format!(
+                "'{}' does not match a room in the assumed split ({})",
+                s.room,
+                model
+                    .rooms
+                    .iter()
+                    .map(|r| r.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            Some(i) => {
+                if coverage.span_days < 7.0 {
+                    reasons.push(format!(
+                        "series spans {:.1} days (need at least 7)",
+                        coverage.span_days
+                    ));
+                }
+                if coverage.points < 100 {
+                    reasons.push(format!("{} readings (need at least 100)", coverage.points));
+                }
+                match coverage.median_cadence_minutes {
+                    Some(m) if m <= 120.0 => {}
+                    Some(m) => reasons.push(format!(
+                        "median cadence {:.1} h is too sparse (need 2 h or better)",
+                        m / 60.0
+                    )),
+                    None => reasons.push("too few readings to tell the cadence".to_string()),
+                }
+                if coverage.coverage_pct < 50.0 {
+                    reasons.push(format!(
+                        "coverage {:.0}% of expected readings (need at least 50%; gaps are not interpolated)",
+                        coverage.coverage_pct
+                    ));
+                }
+                if coverage.half_hour_coverage_pct < 20.0 {
+                    reasons.push(format!(
+                        "only {:.0}% of half-hours have a reading (need at least 20%)",
+                        coverage.half_hour_coverage_pct
+                    ));
+                }
+                if usable_context.is_empty() {
+                    reasons.push("no outside/heating context to predict from".to_string());
+                } else {
+                    if compared_points < 100 {
+                        reasons.push(format!(
+                            "{compared_points} compared half-hours (need at least 100; context must overlap the readings)"
+                        ));
+                    }
+                    let observed_slots = slots_by_model_room[*i]
+                        .as_ref()
+                        .map(|s| s.len())
+                        .unwrap_or(0);
+                    if observed_slots > 0 && (compared_points as f64) < 0.5 * observed_slots as f64
+                    {
+                        reasons.push(format!(
+                            "context covers only {compared_points} of {observed_slots} observed half-hours (need at least half)"
+                        ));
+                    }
+                    if t_out_range < 3.0 {
+                        reasons.push(format!(
+                            "outside temperature varied only {t_out_range:.1} °C over the compared period (need at least 3 °C to separate gains from heat loss)"
+                        ));
+                    }
+                    if !(0.05..=0.95).contains(&heating_on_fraction) {
+                        reasons.push(
+                            "heating was effectively always on or always off over the compared period, so a gain correction cannot be separated from the heating itself"
+                                .to_string(),
+                        );
+                    }
+                }
+                if reasons.is_empty() {
+                    fittable[*i] = true;
+                }
+            }
+        }
+        assessments.push(RoomFitAssessment {
+            room: s.room.clone(),
+            matched_room: idx.map(|i| model.rooms[i].name.clone()),
+            coverage,
+            compared_points,
+            bias_c,
+            rmse_c,
+            correction_w: None,
+            correction_interval_w: None,
+            corrected_bias_c: None,
+            corrected_rmse_c: None,
+            correction_at_bound: false,
+            reasons,
+        });
+    }
+
+    // Bounded equivalent-gain correction: coordinate search over the
+    // fittable rooms (two passes — rooms are coupled, so one room's
+    // correction moves its neighbours' residuals), each searched
+    // within ±MAX_ROOM_GAIN_CORRECTION_W on that room's own RMSE.
+    if fittable.iter().any(|f| *f) {
+        let mut corrections = vec![0.0f64; model.rooms.len()];
+        let variant = |corrections: &[f64]| {
+            let mut m = model.clone();
+            for (room, corr) in m.rooms.iter_mut().zip(corrections) {
+                room.internal_gain_w += corr;
+            }
+            m
+        };
+        let room_rmse = |corrections: &[f64], room: usize| -> f64 {
+            let (res, _) =
+                room_residuals(&variant(corrections), &slots_by_model_room, &usable_context);
+            bias_rmse(&res[room])
+                .map(|(_, rmse)| rmse)
+                .unwrap_or(f64::INFINITY)
+        };
+        for _pass in 0..4 {
+            let before_pass = corrections.clone();
+            for room in 0..model.rooms.len() {
+                if !fittable[room] {
+                    continue;
+                }
+                // Coarse grid, then refine around the best.
+                let mut best = corrections[room];
+                let mut best_rmse = room_rmse(&corrections, room);
+                let mut candidate = -MAX_ROOM_GAIN_CORRECTION_W;
+                while candidate <= MAX_ROOM_GAIN_CORRECTION_W + 1e-9 {
+                    let mut trial = corrections.clone();
+                    trial[room] = candidate;
+                    let rmse = room_rmse(&trial, room);
+                    if rmse < best_rmse {
+                        best_rmse = rmse;
+                        best = candidate;
+                    }
+                    candidate += 25.0;
+                }
+                let mut candidate = (best - 25.0).max(-MAX_ROOM_GAIN_CORRECTION_W);
+                let refine_end = (best + 25.0).min(MAX_ROOM_GAIN_CORRECTION_W);
+                while candidate <= refine_end + 1e-9 {
+                    let mut trial = corrections.clone();
+                    trial[room] = candidate;
+                    let rmse = room_rmse(&trial, room);
+                    if rmse < best_rmse {
+                        best_rmse = rmse;
+                        best = candidate;
+                    }
+                    candidate += 5.0;
+                }
+                corrections[room] = best;
+            }
+            if corrections
+                .iter()
+                .zip(&before_pass)
+                .all(|(a, b)| (a - b).abs() < 5.0)
+            {
+                break;
+            }
+        }
+        let (corrected_residuals, _) = room_residuals(
+            &variant(&corrections),
+            &slots_by_model_room,
+            &usable_context,
+        );
+        for (assessment, idx) in assessments.iter_mut().zip(&matched_idx) {
+            let Some(i) = idx else { continue };
+            if !fittable[*i] {
+                continue;
+            }
+            let corr = corrections[*i];
+            // Approximate profile interval: corrections whose SSE is
+            // within a chi-square(1) 95% step of the best, floored at
+            // ±25 W because model/context error is not in the SSE.
+            let n = corrected_residuals[*i].len() as f64;
+            let best_sse: f64 = corrected_residuals[*i].iter().map(|r| r * r).sum();
+            let threshold = best_sse * (1.0 + 3.84 / (n - 1.0).max(1.0));
+            let sse_at = |probe: f64| -> f64 {
+                let mut trial = corrections.clone();
+                trial[*i] = probe;
+                let (res, _) =
+                    room_residuals(&variant(&trial), &slots_by_model_room, &usable_context);
+                res[*i].iter().map(|r| r * r).sum()
+            };
+            let (mut lo, mut hi) = (corr, corr);
+            let mut probe = corr - 10.0;
+            while probe >= -MAX_ROOM_GAIN_CORRECTION_W && sse_at(probe) <= threshold {
+                lo = probe;
+                probe -= 10.0;
+            }
+            let mut probe = corr + 10.0;
+            while probe <= MAX_ROOM_GAIN_CORRECTION_W && sse_at(probe) <= threshold {
+                hi = probe;
+                probe += 10.0;
+            }
+            lo = (lo.min(corr - 25.0)).max(-MAX_ROOM_GAIN_CORRECTION_W);
+            hi = (hi.max(corr + 25.0)).min(MAX_ROOM_GAIN_CORRECTION_W);
+            let (cbias, crmse) =
+                bias_rmse(&corrected_residuals[*i]).unwrap_or((f64::NAN, f64::NAN));
+            assessment.correction_w = Some(corr);
+            assessment.correction_interval_w = Some((lo, hi));
+            assessment.corrected_bias_c = Some(cbias);
+            assessment.corrected_rmse_c = Some(crmse);
+            assessment.correction_at_bound = corr.abs() >= MAX_ROOM_GAIN_CORRECTION_W - 5.0;
+            assessment.reasons.clear();
+        }
+        notes.push(
+            "A fitted correction is an equivalent constant gain: it also absorbs a sensor offset, a radiator-share error or a heat-loss-share error, so it says how much steady heat would explain the room, not which assumption is wrong. The interval is statistical only (model/context error excluded, floored at ±25 W). Corrections are not applied automatically — if one looks plausible, edit that room's internal gains on the dashboard yourself (a correction taking a room below 0 W total cannot be typed in as gains — that points at radiator/heat-loss share or the sensor instead); the whole-house model remains the default for advice and alerts."
+                .to_string(),
+        );
+    } else if !usable_context.is_empty() {
+        notes.push(
+            "No room met the fitting gates, so no correction is suggested; the assumed splits remain assumptions, not measurements. The whole-house model remains the default for advice and alerts."
+                .to_string(),
+        );
+    }
+    notes.push(
+        "Comparison method: assumed model simulated over the export's outside/heating context in half-hour slots (readings averaged into their slot, gaps never interpolated, first 6 h of each continuous context segment excluded). Advisory only; nothing is switched."
+            .to_string(),
+    );
+
+    RoomSeriesReport {
+        rooms: assessments,
+        context_points: usable_context.len(),
+        context_span_days,
+        notes,
+    }
+}
+
+/// The known truth behind the synthetic per-room fixture: equivalent
+/// gain corrections (W) by room, relative to the sample house's
+/// assumed gains. Kitchen behaves as if it gains 300 W more than
+/// assumed (cooking), Bedroom 1 as if 150 W less; the rest match.
+pub fn synthetic_room_series_truth() -> Vec<(String, f64)> {
+    vec![
+        ("Front room".to_string(), 0.0),
+        ("Kitchen".to_string(), 300.0),
+        ("Bedroom 1".to_string(), -150.0),
+        ("Bedroom 2".to_string(), 0.0),
+    ]
+}
+
+/// Synthetic per-room export with known truth, half-hourly for
+/// `days`: the sample-house split of a UA 210 W/K, C 38 MJ/K house
+/// (the `--sample-csv` house), with the truth corrections above
+/// applied to the gains, synthetic outside weather, dumb-timer
+/// heating holding the front room near comfort, ±0.05 °C sensor
+/// noise, and the context columns included — so `--check-rooms` can
+/// recover the corrections with no sensors and no private data.
+/// Clearly synthetic; not a real house.
+pub fn synthetic_room_series_csv(days: usize) -> String {
+    let whole = ThermalModel {
+        ua_w_per_k: 210.0,
+        c_j_per_k: 38.0e6,
+    };
+    let mut model = MultiRoomModel::sample_house(&whole);
+    for (room, corr) in model.rooms.iter_mut().zip(synthetic_room_series_truth()) {
+        room.internal_gain_w += corr.1;
+    }
+    let start = days_from_civil(2026, 1, 5) * 1440;
+    let mut temps = vec![16.0f64; model.rooms.len()];
+    let mut out = String::from(
+        "# BuildingManager synthetic per-room export - not a real house.\n# Known truth: Kitchen gains +300 W vs assumed, Bedroom 1 -150 W.\ntimestamp_utc,room,temp_c,t_out_c,heating_w\n",
+    );
+    for i in 0..days * 48 {
+        let epoch = start + i as i64 * 30;
+        let hour = i as f64 * 0.5;
+        let (t_out, _, _) = synthetic_weather(hour);
+        let local_hour = (epoch.rem_euclid(1440)) as f64 / 60.0;
+        let target = if dumb_timer_heating_expected(local_hour) {
+            20.5
+        } else {
+            16.0
+        };
+        let front = temps[0];
+        let heating_w = if front > target + 0.1 {
+            0.0
+        } else {
+            (whole.ua_w_per_k * (target - t_out)
+                + whole.c_j_per_k * (target - front).max(0.0) / 3600.0)
+                .clamp(0.0, 12_000.0)
+        };
+        for (r, room) in model.rooms.iter().enumerate() {
+            let noise = 0.05 * ((i * 4 + r) as f64 * 7.2331).sin();
+            out.push_str(&format!(
+                "{},{},{:.2},{:.2},{:.0}\n",
+                format_epoch_minutes(epoch),
+                room.name,
+                temps[r] + noise,
+                t_out,
+                heating_w
+            ));
+        }
+        temps = model
+            .step(&temps, t_out, heating_w, 0.5)
+            .expect("synthetic model is valid");
+    }
+    out
+}
+
+/// The same synthetic per-room export as JSON.
+pub fn synthetic_room_series_json(days: usize) -> String {
+    let csv = synthetic_room_series_csv(days);
+    let import = parse_room_series_csv(&csv).expect("synthetic CSV parses");
+    let context: std::collections::HashMap<i64, &RoomContextPoint> = import
+        .context
+        .iter()
+        .map(|c| (c.epoch_minutes, c))
+        .collect();
+    let mut rows: Vec<(i64, String, f64)> = Vec::new();
+    for s in &import.series {
+        for (epoch, temp) in &s.points {
+            rows.push((*epoch, s.room.clone(), *temp));
+        }
+    }
+    rows.sort_by_key(|r| r.0);
+    let mut out = String::from(
+        "{\"source\":\"BuildingManager synthetic per-room export - not a real house\",\"observations\":[",
+    );
+    for (i, (epoch, room, temp)) in rows.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let ctx = context[epoch];
+        out.push_str(&format!(
+            "{{\"timestamp_utc\":\"{}\",\"room\":\"{}\",\"temp_c\":{:.2},\"t_out_c\":{:.2},\"heating_w\":{:.0}}}",
+            format_epoch_minutes(*epoch),
+            room,
+            temp,
+            ctx.t_out_c.unwrap_or(0.0),
+            ctx.heating_w.unwrap_or(0.0)
         ));
     }
     out.push_str("]}\n");
@@ -7757,5 +9123,215 @@ mod tests {
         let mut bad_setpoint = shares.clone();
         bad_setpoint[1].setpoint_c = Some(31.0);
         assert!(normalise_room_shares(&bad_setpoint).is_err());
+    }
+
+    #[test]
+    fn room_series_parse_aliases_gaps_duplicates_and_coverage() {
+        // Aliases, blank = gap, Fahrenheit dropped+counted, duplicate
+        // merged (later wins), context merged across room rows,
+        // unmatched room kept and reported.
+        let csv = "\
+timestamp,room_name,temperature_c,outside_temp_c,heating_on
+2026-01-05T00:00:00+00:00,Kitchen,18.0,4.0,true
+2026-01-05T00:30:00+00:00,kitchen,18.2,4.1,true
+2026-01-05T00:30:00+00:00,Kitchen,18.4,,
+2026-01-05T01:00:00+00:00,Kitchen,,4.3,false
+2026-01-05T01:30:00+00:00,Kitchen,68.0,4.4,false
+2026-01-05T02:00:00+00:00,Kitchen,18.6,4.5,false
+2026-01-05T06:00:00+00:00,Kitchen,17.9,5.0,false
+2026-01-05T00:00:00+00:00,Conservatory,12.0,,
+2026-01-05T00:00:00+00:00,,20.0,,
+not-a-time,Kitchen,18.0,,
+";
+        let import = parse_room_series_csv(csv).expect("parses");
+        assert_eq!(import.series.len(), 2);
+        let kitchen = &import.series[0];
+        assert_eq!(kitchen.room, "Kitchen");
+        // 00:00, 00:30 (duplicate merged to 18.4), 02:00, 06:00.
+        assert_eq!(kitchen.points.len(), 4);
+        assert_eq!(kitchen.points[1].1, 18.4);
+        assert_eq!(import.duplicate_rows, 1);
+        assert_eq!(import.blank_rows, 1);
+        assert!(
+            import.skipped_rows >= 2,
+            "Fahrenheit + roomless + bad time: {import:?}"
+        );
+        // Context: 00:00, 00:30, 01:00 (blank-temp row still carries
+        // it), 01:30, 02:00, 06:00.
+        assert_eq!(import.context.len(), 6);
+        let coverage = import.coverage();
+        let k = &coverage[0];
+        assert_eq!(k.points, 4);
+        assert!(k.median_cadence_minutes.is_some());
+        assert!(k.gap_count >= 1, "02:00->06:00 is a gap: {k:?}");
+        assert!(k.longest_gap_hours >= 3.9);
+        assert!(k.coverage_pct < 100.0);
+        assert!(k.half_hour_coverage_pct < 50.0);
+        // JSON shape, same fields, wrapper object + metadata ignored.
+        let json = r#"{"source":"test","observations":[
+          {"timestamp_utc":"2026-01-05T00:00:00+00:00","room":"bedroom_1","temp_c":17.5,"t_out_c":4.0,"heating_w":3000},
+          {"timestamp_utc":"2026-01-05T00:30:00+00:00","room":"Bedroom 1","temp_c":17.6,"t_out_c":4.1,"heating_w":2800},
+          {"timestamp_utc":"2026-01-05T01:00:00+00:00","room":"Bedroom 1","temp_c":null}
+        ]}"#;
+        let import = parse_room_series(json).expect("json parses");
+        assert_eq!(import.source_format, "JSON");
+        assert_eq!(import.series.len(), 1);
+        assert_eq!(import.series[0].points.len(), 2);
+        assert_eq!(import.blank_rows, 1);
+        assert_eq!(import.context.len(), 2);
+        // Refusals in plain English.
+        assert!(parse_room_series_csv("").is_err());
+        assert!(parse_room_series_csv("a,b,c\n1,2,3\n").is_err());
+        assert!(parse_room_series_json("{}").is_err());
+    }
+
+    #[test]
+    fn room_series_fit_recovers_known_truth_corrections() {
+        // 14 days synthetic, known truth Kitchen +300 W, Bedroom 1
+        // -150 W vs the sample-house assumed gains.
+        let import = parse_room_series_csv(&synthetic_room_series_csv(14)).expect("parses");
+        assert_eq!(import.series.len(), 4);
+        let whole = ThermalModel {
+            ua_w_per_k: 210.0,
+            c_j_per_k: 38.0e6,
+        };
+        let model = MultiRoomModel::sample_house(&whole);
+        let report = assess_room_series(&import, &model, 12_000.0);
+        for (room, truth) in synthetic_room_series_truth() {
+            let a = report
+                .rooms
+                .iter()
+                .find(|r| r.room == room)
+                .unwrap_or_else(|| panic!("{room} assessed"));
+            assert_eq!(a.matched_room.as_deref(), Some(room.as_str()));
+            assert!(
+                a.coverage.span_days > 13.9,
+                "{room} span {}",
+                a.coverage.span_days
+            );
+            assert!(a.coverage.coverage_pct > 99.0, "{room} coverage");
+            assert!(
+                a.compared_points > 600,
+                "{room} compared {}",
+                a.compared_points
+            );
+            let corr = a
+                .correction_w
+                .unwrap_or_else(|| panic!("{room} fitted, reasons {:?}", a.reasons));
+            assert!(
+                (corr - truth).abs() <= 75.0,
+                "{room}: correction {corr:+.0} W vs truth {truth:+.0} W"
+            );
+            let (lo, hi) = a.correction_interval_w.expect("interval");
+            assert!(
+                lo <= corr && corr <= hi && hi - lo >= 50.0,
+                "{room} interval {lo}..{hi}"
+            );
+            assert!(!a.correction_at_bound, "{room} not at bound");
+            // Corrected residuals are sensor-noise sized.
+            assert!(
+                a.corrected_rmse_c.expect("corrected rmse") < 0.15,
+                "{room} corrected RMSE {:?}",
+                a.corrected_rmse_c
+            );
+        }
+        // The uncorrected Kitchen bias is clearly positive (it gains
+        // more than assumed), Bedroom 1 clearly negative.
+        let kitchen = report.rooms.iter().find(|r| r.room == "Kitchen").unwrap();
+        assert!(
+            kitchen.bias_c.expect("bias") > 0.5,
+            "kitchen bias {:?}",
+            kitchen.bias_c
+        );
+        let bed1 = report.rooms.iter().find(|r| r.room == "Bedroom 1").unwrap();
+        assert!(
+            bed1.bias_c.expect("bias") < -0.3,
+            "bedroom1 bias {:?}",
+            bed1.bias_c
+        );
+        let lines = report.summary_lines().join("\n");
+        assert!(
+            lines.contains("fitted equivalent gain correction"),
+            "{lines}"
+        );
+        assert!(lines.contains("Not applied"), "{lines}");
+        assert!(
+            lines.contains("whole-house model remains the default"),
+            "{lines}"
+        );
+        // JSON fixture assesses the same way.
+        let import_json = parse_room_series(&synthetic_room_series_json(14)).expect("json parses");
+        let report_json = assess_room_series(&import_json, &model, 12_000.0);
+        let kitchen_json = report_json
+            .rooms
+            .iter()
+            .find(|r| r.room == "Kitchen")
+            .unwrap();
+        assert!(
+            (kitchen_json.correction_w.expect("fitted") - 300.0).abs() <= 75.0,
+            "json kitchen {:?}",
+            kitchen_json.correction_w
+        );
+    }
+
+    #[test]
+    fn room_series_sparse_or_contextless_refuses_to_fit() {
+        let whole = ThermalModel {
+            ua_w_per_k: 210.0,
+            c_j_per_k: 38.0e6,
+        };
+        let model = MultiRoomModel::sample_house(&whole);
+        // Two days: residuals may be described, but no correction is
+        // fitted and the reasons say why (span gate).
+        let sparse = parse_room_series_csv(&synthetic_room_series_csv(2)).expect("parses");
+        let report = assess_room_series(&sparse, &model, 12_000.0);
+        for a in &report.rooms {
+            assert!(
+                a.correction_w.is_none(),
+                "{} must not fit on 2 days",
+                a.room
+            );
+            assert!(
+                a.reasons.iter().any(|r| r.contains("at least 7")),
+                "{} reasons {:?}",
+                a.room,
+                a.reasons
+            );
+        }
+        let lines = report.summary_lines().join("\n");
+        assert!(lines.contains("not enough data to fit"), "{lines}");
+        // No context columns: coverage only, no comparison, no fit.
+        let mut no_context = String::from("timestamp_utc,room,temp_c\n");
+        for i in 0..14 * 48 {
+            let epoch = days_from_civil(2026, 1, 5) * 1440 + i * 30;
+            no_context.push_str(&format!("{},Kitchen,19.0\n", format_epoch_minutes(epoch)));
+        }
+        let import = parse_room_series_csv(&no_context).expect("parses");
+        assert!(import.warnings.iter().any(|w| w.contains("no t_out_c")));
+        let report = assess_room_series(&import, &model, 12_000.0);
+        let kitchen = &report.rooms[0];
+        assert_eq!(kitchen.compared_points, 0);
+        assert!(kitchen.bias_c.is_none() && kitchen.correction_w.is_none());
+        assert!(
+            kitchen
+                .reasons
+                .iter()
+                .any(|r| r.contains("no outside/heating context")),
+            "{:?}",
+            kitchen.reasons
+        );
+        // Unmatched room: reported, never guessed into a model room.
+        let unmatched = parse_room_series_csv(
+            "timestamp_utc,room,temp_c,t_out_c,heating_w\n\
+             2026-01-05T00:00:00+00:00,Conservatory,12.0,4.0,3000\n",
+        )
+        .expect("parses");
+        let report = assess_room_series(&unmatched, &model, 12_000.0);
+        assert!(report.rooms[0].matched_room.is_none());
+        assert!(report.rooms[0].correction_w.is_none());
+        assert!(report
+            .summary_lines()
+            .join("\n")
+            .contains("does not match any room"));
     }
 }

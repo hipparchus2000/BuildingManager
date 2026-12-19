@@ -53,6 +53,18 @@
 //!                              only, uncertainty shown
 //!   buildingmanager --sample-rooms [file]
 //!                              write the sample multi-room scenario JSON
+//!   buildingmanager --check-rooms <file>
+//!                              validate a per-room temperature export
+//!                              (slice 11, CSV/JSON:
+//!                              timestamp_utc,room,temp_c[,t_out_c,
+//!                              heating_w]) and report coverage,
+//!                              residuals vs the assumed room split and,
+//!                              only where gates are met, a bounded
+//!                              equivalent-gain correction per room;
+//!                              records/applies nothing
+//!   buildingmanager --sample-rooms-temp [file] [days]
+//!                              write a synthetic per-room export with
+//!                              known truth (.json for JSON)
 //!
 //! Settings live in `buildingmanager-settings.txt` next to the binary's
 //! working directory (override with BUILDINGMANAGER_SETTINGS). Advisory
@@ -73,6 +85,11 @@ fn main() {
         Some("--demo") => demo(),
         Some("--rooms") => rooms_cli(),
         Some("--sample-rooms") => sample_rooms_cli(args.get(2).map(|s| s.as_str())),
+        Some("--check-rooms") => check_rooms_cli(args.get(2).map(|s| s.as_str())),
+        Some("--sample-rooms-temp") => sample_rooms_temp_cli(
+            args.get(2).map(|s| s.as_str()),
+            args.get(3).map(|s| s.as_str()),
+        ),
         Some("--tariff") => tariff_cli(),
         Some("--alerts") => alerts_cli(&args[2..]),
         Some("--check-observed") => check_observed_cli(args.get(2).map(|s| s.as_str())),
@@ -94,7 +111,7 @@ fn main() {
             bright_fetch_cli(&profile, days.clamp(1, 366));
         }
         Some("--help") | Some("-h") => {
-            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --tariff   tariff in use + dated UK price-cap defaults\n  buildingmanager --alerts [postcode] [--observed <file>]   house-cold/dog-home/frost alert check (records sent alerts, anti-nag); observed export adds the heating-failure check\n  buildingmanager --check-observed <file>   validate a read-only observed CSV/JSON export (timestamp_utc,indoor_c,heating_on,fuel_kwh) and preview the heating-failure check\n  buildingmanager --sample-observed [file]   write a fresh synthetic observed export ending now (.json for JSON)\n  buildingmanager --demo    advisory demo, synthetic weather\n  buildingmanager --rooms    multi-room view (assumed room split — edit shares/gains/setpoints/coupling on the dashboard — synthetic week, advisory only)\n  buildingmanager --sample-rooms [file]   write sample multi-room scenario JSON");
+            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --tariff   tariff in use + dated UK price-cap defaults\n  buildingmanager --alerts [postcode] [--observed <file>]   house-cold/dog-home/frost alert check (records sent alerts, anti-nag); observed export adds the heating-failure check\n  buildingmanager --check-observed <file>   validate a read-only observed CSV/JSON export (timestamp_utc,indoor_c,heating_on,fuel_kwh) and preview the heating-failure check\n  buildingmanager --sample-observed [file]   write a fresh synthetic observed export ending now (.json for JSON)\n  buildingmanager --demo    advisory demo, synthetic weather\n  buildingmanager --rooms    multi-room view (assumed room split — edit shares/gains/setpoints/coupling on the dashboard — synthetic week, advisory only)\n  buildingmanager --sample-rooms [file]   write sample multi-room scenario JSON\n  buildingmanager --check-rooms <file>   validate a per-room temperature CSV/JSON export (timestamp_utc,room,temp_c[,t_out_c,heating_w]): coverage, residuals vs the assumed room split, bounded correction only where gates are met; records/applies nothing\n  buildingmanager --sample-rooms-temp [file] [days]   write synthetic per-room export with known truth (.json for JSON)");
         }
         _ => wizard_cli(),
     }
@@ -827,6 +844,212 @@ fn sample_observed_cli(path: Option<&str>) {
     }
 }
 
+/// Load a per-room temperature export (slice 11): an explicit path
+/// always, else `BUILDINGMANAGER_ROOMS_TEMP`, else
+/// `buildingmanager-rooms-temp.csv` / `.json` next to the settings if
+/// present (drop a sensor export there and the dashboard rooms card
+/// checks the assumed split against it). Read-only; the file stays
+/// where the user put it and nothing is copied or uploaded.
+type RoomSeriesLoad = Option<Result<(String, RoomSeriesImport), String>>;
+
+fn load_room_series(explicit: Option<&str>) -> RoomSeriesLoad {
+    let path = match explicit {
+        Some(p) => p.to_string(),
+        None => {
+            if let Ok(p) = std::env::var("BUILDINGMANAGER_ROOMS_TEMP") {
+                p
+            } else if std::path::Path::new(&observed_path_next_to_settings(
+                "buildingmanager-rooms-temp.csv",
+            ))
+            .exists()
+            {
+                observed_path_next_to_settings("buildingmanager-rooms-temp.csv")
+            } else if std::path::Path::new(&observed_path_next_to_settings(
+                "buildingmanager-rooms-temp.json",
+            ))
+            .exists()
+            {
+                observed_path_next_to_settings("buildingmanager-rooms-temp.json")
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(match std::fs::read_to_string(&path) {
+        Ok(text) => parse_room_series(&text)
+            .map(|import| (path.clone(), import))
+            .map_err(|e| format!("Per-room file {path}: {e}")),
+        Err(e) => Err(format!("Could not read per-room file {path} ({e}).")),
+    })
+}
+
+/// Assess a loaded per-room import against the profile's assumed
+/// room split of the whole-house model (fitted if learned, else
+/// prior). Returns plain-English lines; nothing is applied or saved.
+fn room_series_report_lines(
+    profile: &HouseProfile,
+    whole: &ThermalModel,
+    import: &RoomSeriesImport,
+) -> Result<Vec<String>, String> {
+    let model = MultiRoomModel::from_room_shares_and_couplings(
+        whole,
+        &profile.rooms,
+        &profile.room_couplings,
+    )?;
+    let report = assess_room_series(import, &model, profile.heating.typical_output_watts());
+    Ok(report.summary_lines())
+}
+
+/// `--check-rooms <file>`: validate a per-room temperature export
+/// (slice 11) and report coverage, residuals against the assumed
+/// room split, and — only where the gates are met — a bounded
+/// equivalent-gain correction per room. Records nothing, applies
+/// nothing; the whole-house model remains the default for advice
+/// and alerts. No account, network or hardware needed.
+fn check_rooms_cli(path: Option<&str>) {
+    let Some(path) = path else {
+        println!("Usage: buildingmanager --check-rooms <rooms-temp.csv|rooms-temp.json>");
+        println!(
+            "Expected columns/fields: timestamp_utc,room,temp_c[,t_out_c,heating_w] (heating_on instead of heating_w also works)"
+        );
+        println!("One row per reading, any cadence; blank temp_c = gap, never zero. Without t_out_c/heating context, coverage is reported but no correction can be fitted.");
+        println!("No export handy? buildingmanager --sample-rooms-temp");
+        return;
+    };
+    let load = load_room_series(Some(path));
+    let Some(result) = &load else {
+        return;
+    };
+    let (path, import) = match result {
+        Ok(pair) => pair,
+        Err(e) => {
+            println!("{e}");
+            return;
+        }
+    };
+    let (profile, is_saved) = load_profile(None);
+    let learned = load_learned();
+    let (whole, learning) = match &learned {
+        Some(l) => (l.model, l.learning_state()),
+        None => (
+            ThermalModel::from_profile(&profile),
+            LearningState::prior_only(),
+        ),
+    };
+    println!(
+        "Per-room temperature check ({}) against the {} assumed room split of the whole-house model (heat loss {:.0} W/K, {}).",
+        if is_saved {
+            "your saved house"
+        } else {
+            "example house — run the wizard to set up yours"
+        },
+        if profile.rooms == sample_room_shares() {
+            "sample-house"
+        } else {
+            "edited"
+        },
+        whole.ua_w_per_k,
+        learning.label
+    );
+    if learned.is_none() {
+        println!("Note: no fitted whole-house model yet (prior only), so any correction also absorbs whole-house error — fit meter data first (--import-csv, or --sample-csv + --sample-room-csv to try the synthetic path) for corrections that mean room differences.");
+    }
+    println!(
+        "File {path} ({}): {}.",
+        import.source_format,
+        import.summary_line()
+    );
+    for w in &import.warnings {
+        println!("Warning: {w}");
+    }
+    match room_series_report_lines(&profile, &whole, import) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        Err(e) => println!("Room model refused: {e}"),
+    }
+    println!("Check only — nothing recorded, nothing applied, nothing switched. Assumed splits stay assumptions until measured series like this earn a correction, and even then you decide whether to type it into the dashboard gains.");
+}
+
+/// `--sample-rooms-temp [file] [days]`: write the synthetic per-room
+/// export with known truth (Kitchen gains +300 W vs assumed, Bedroom
+/// 1 −150 W; `.json` for JSON), so `--check-rooms` can be tried with
+/// no sensors. Default 14 days — long enough to pass the fit gates;
+/// try 2 days to see the honest refusal.
+fn sample_rooms_temp_cli(path: Option<&str>, days: Option<&str>) {
+    let path = path.unwrap_or("buildingmanager-sample-rooms-temp.csv");
+    let days: usize = days
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(14)
+        .clamp(1, 366);
+    let text = if path.to_ascii_lowercase().ends_with(".json") {
+        synthetic_room_series_json(days)
+    } else {
+        synthetic_room_series_csv(days)
+    };
+    match std::fs::write(path, text) {
+        Ok(()) => println!(
+            "Wrote synthetic per-room export to {path}: {days} days half-hourly, front room/kitchen/two bedrooms, with outside/heating context. Known truth: Kitchen gains +300 W vs the assumed split, Bedroom 1 −150 W. It is not a real house.\nTry it: buildingmanager --check-rooms {path} (closest to the known truth once a whole-house model is fitted — e.g. --sample-csv + --sample-room-csv, then --import-csv, first; on a prior-only model the corrections also absorb whole-house error and say so)"
+        ),
+        Err(e) => println!("Could not write {path} ({e})."),
+    }
+}
+
+/// Dashboard rooms-card section (slice 11): measured per-room series
+/// checking the assumed split, when an export sits next to the
+/// settings; otherwise how to supply one. Preview only — viewing
+/// never applies a correction, and the whole-house model remains
+/// the default for advice and alerts.
+fn room_series_block_html(
+    profile: &HouseProfile,
+    whole: &ThermalModel,
+    prior_only: bool,
+) -> String {
+    match load_room_series(None) {
+        None => format!(
+            "<p><small>Measured room temperatures: none supplied yet, so the split above stays an assumption. Save a sensor export as <code>{}</code> (columns <code>timestamp_utc,room,temp_c,t_out_c,heating_w</code>, or the same fields as JSON) and this card checks the assumed split against it — coverage, residuals, and a bounded correction only where the data earn one. Try <code>buildingmanager --sample-rooms-temp</code> for synthetic data with known truth, then <code>buildingmanager --check-rooms buildingmanager-sample-rooms-temp.csv</code>.</small></p>",
+            esc(&observed_path_next_to_settings(
+                "buildingmanager-rooms-temp.csv"
+            ))
+        ),
+        Some(Err(e)) => format!(
+            "<p><small>{} The assumed split above is unchecked; advice and alerts still use the whole-house model.</small></p>",
+            esc(&e)
+        ),
+        Some(Ok((path, import))) => {
+            let warnings: String = import
+                .warnings
+                .iter()
+                .map(|w| format!("<li>Warning: {}</li>", esc(w)))
+                .collect();
+            match room_series_report_lines(profile, whole, &import) {
+                Ok(lines) => {
+                    let mut items: String = lines
+                        .iter()
+                        .map(|l| format!("<li>{}</li>", esc(l)))
+                        .collect();
+                    if prior_only {
+                        items.push_str("<li>No fitted whole-house model yet (prior only), so any correction also absorbs whole-house error — fit meter data first for corrections that mean room differences.</li>");
+                    }
+                    format!(
+                        "<p><small>Measured room temperatures from <code>{}</code> ({}): {}. Checked against the assumed split above; corrections are suggested, never applied automatically.</small></p><ul>{items}{warnings}</ul>",
+                        esc(&path),
+                        esc(&import.source_format),
+                        esc(&import.summary_line())
+                    )
+                }
+                Err(e) => format!(
+                    "<p><small>Measured room temperatures from <code>{}</code> could not be checked: {}.</small></p>",
+                    esc(&path),
+                    esc(&e)
+                ),
+            }
+        }
+    }
+}
+
 /// `--rooms` (slices 9a/9b/10): multi-room view of the house — the
 /// profile's assumed room split (sample house until the assumptions
 /// are edited on the dashboard) of the whole-house model (fitted if a learned
@@ -1042,7 +1265,7 @@ fn rooms_demo_text(
     out.push_str(
         "Room shares, radiator shares, internal gains, reporting setpoints and internal-wall \
          coupling are assumed, not measured — fitting rooms separately needs per-room \
-         temperature series. Edit them on the dashboard (--serve); they are saved in the \
+         temperature series (slice 11: --check-rooms <file> checks them, --sample-rooms-temp writes synthetic known-truth data). Edit them on the dashboard (--serve); they are saved in the \
          settings file. The whole-house model remains the default for advice and alerts. \
          Advisory only: nothing is switched.\n",
     );
@@ -1179,13 +1402,14 @@ fn rooms_card_html(
     } else {
         "<p><small>Edit the room assumptions on the dashboard home page; they are saved in the settings file.</small></p>".to_string()
     };
+    let measured_block = room_series_block_html(profile, &whole, learned.is_none());
     format!(
         "<div class=card><h2>Rooms — assumed split of the whole house</h2>\
          <p>How the rooms might differ over the next 7 days on the usual timer (06:00–09:00 / 15:30–22:30), splitting the whole-house model (heat loss {:.0} W/K) by {split_kind}. {}</p>\
          <table><tr><th>Room</th><th>Share of house</th><th>Radiator share</th><th>Min</th><th>Max</th><th>End of week (range)</th><th>Frost</th></tr>{rows}</table>\
          <p>Uncertainty: {}; the end-of-week range re-runs the front-room thermostat with whole-house heat loss ±{:.0}%.</p>\
          <p><small>Honest labelling: room shares, radiator shares, internal gains and reporting setpoints ({}) and internal-wall coupling ({}) are <strong>assumed splits of the whole-house model — not measured and not fitted per room</strong>. Whole-house meter data alone cannot tell rooms apart; fitting rooms separately needs per-room temperature series. The whole-house model above remains the default for advice and alerts. Advisory only — nothing is switched.</small></p>\
-         {edit_block}</div>",
+         {measured_block}{edit_block}</div>",
         whole.ua_w_per_k,
         esc(weather_note),
         esc(&learning.label),
@@ -2620,6 +2844,59 @@ mod bright_tests {
 #[cfg(test)]
 mod rooms_tests {
     use super::*;
+
+    #[test]
+    fn check_rooms_report_recovers_truth_and_labels_honestly() {
+        // Slice 11 desktop surface: explicit file load, report lines
+        // against the known-truth house, sparse refusal, and the
+        // dashboard block hint when no export is supplied.
+        let dir = std::env::temp_dir().join(format!("bm-rooms-temp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rooms-temp.csv");
+        std::fs::write(&path, synthetic_room_series_csv(14)).unwrap();
+        let load = load_room_series(Some(path.to_str().unwrap()));
+        let (_, import) = match load {
+            Some(Ok(pair)) => pair,
+            other => panic!(
+                "explicit per-room file loads: {:?}",
+                other.map(|r| r.map(|_| ()))
+            ),
+        };
+        assert_eq!(import.series.len(), 4);
+        // Missing explicit file is an error, never a silent fallback.
+        assert!(matches!(
+            load_room_series(Some("/nonexistent/rooms-temp.csv")),
+            Some(Err(_))
+        ));
+        let profile = example_profile();
+        let whole = ThermalModel {
+            ua_w_per_k: 210.0,
+            c_j_per_k: 38.0e6,
+        };
+        let lines = room_series_report_lines(&profile, &whole, &import).unwrap();
+        let text = lines.join("\n");
+        assert!(text.contains("Kitchen: 672 readings"), "{text}");
+        assert!(
+            text.contains("fitted equivalent gain correction +300 W"),
+            "{text}"
+        );
+        assert!(text.contains("Not applied"), "{text}");
+        assert!(
+            text.contains("whole-house model remains the default"),
+            "{text}"
+        );
+        // Sparse (2-day) export: honest refusal through the same path.
+        let sparse = parse_room_series_csv(&synthetic_room_series_csv(2)).unwrap();
+        let text = room_series_report_lines(&profile, &whole, &sparse)
+            .unwrap()
+            .join("\n");
+        assert!(text.contains("not enough data to fit"), "{text}");
+        assert!(
+            !text.contains("fitted equivalent gain correction"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn rooms_demo_text_labels_assumptions_and_uncertainty() {

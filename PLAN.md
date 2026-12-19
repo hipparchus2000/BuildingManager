@@ -36,6 +36,20 @@ crates/bm-core/      pure Rust, zero dependencies
                      shares, gains, setpoints and coupling all
                      user-editable, persisted in settings,
                      slices 9b/10), whole-house stays the default
+  roomseries         per-room temperature series + gated fit
+                     (slice 11): documented CSV/JSON export
+                     (timestamp_utc,room,temp_c[,t_out_c,heating_w];
+                     aliases, blank = gap, Fahrenheit/implausible
+                     dropped+counted, duplicates merged, unmatched
+                     rooms reported), per-room coverage (span,
+                     cadence, % expected + % half-hours, gaps, no
+                     interpolation), residuals vs the assumed
+                     multi-room model over the export's context,
+                     bounded (±500 W) equivalent-gain correction
+                     with approximate interval only where
+                     coverage/duration/context gates are met,
+                     else "not enough data to fit" with reasons;
+                     corrections suggested, never applied
   controller         deterministic, clamped 12–22 °C, anti-short-cycle
   weather            postcodes.io + Open-Meteo URL builders / parsers,
                      forecast + daily summaries, synthetic fallback
@@ -84,6 +98,14 @@ crates/bm-desktop/   Windows/Mac/Linux binary
                      model on the live forecast with editable
                      shares/gains/setpoints/coupling
   --sample-rooms     sample multi-room scenario JSON
+  --check-rooms      validate a per-room temperature export +
+                     coverage/residuals/gated correction report;
+                     records/applies nothing; dashboard rooms card
+                     shows the same check when
+                     buildingmanager-rooms-temp.csv/.json sits
+                     next to the settings
+  --sample-rooms-temp synthetic per-room export, known truth
+                     (Kitchen +300 W, Bedroom 1 −150 W vs assumed)
   --sample-csv       synthetic known-truth meter data (no account needed)
   --sample-room-csv  matching synthetic room-temperature log
   local web UI       serves the wizard + dashboard on the home LAN;
@@ -414,8 +436,65 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
       refused creating no settings file. Advisory only; nothing is
       switched, no vendor/control code. Per-room fitting still waits
       for per-room temperature series.
-- [ ] Later: per-room parameter fitting (needs per-room temperature
-      series), LLM supervisor suggestions (bounded, logged), other
+- [x] **Slice 11 (19 Dec 2026):** per-room temperature series +
+      honestly gated fit/report — the "Later" per-room fitting item,
+      in the slice-8a pattern (documented export format, no vendor
+      account/credential/hardware/control). Ingestion in `bm-core`:
+      CSV or JSON, `timestamp_utc,room,temp_c[,t_out_c,heating_w]`
+      (`heating_on` instead of `heating_w` also works; header/field
+      aliases, ISO or epoch timestamps, blank temp = gap never zero,
+      Fahrenheit/implausible readings dropped and counted, duplicates
+      merged later-wins, room names matched ignoring case/punctuation,
+      unmatched rooms reported never guessed). Coverage per room:
+      span, median cadence, coverage of expected readings at that
+      cadence and of half-hour slots, gap count/longest gap; readings
+      averaged into their half-hour slot for comparison, gaps never
+      interpolated. Fit/report: assumed multi-room model simulated
+      over the export's outside/heating context (continuous segments
+      only, context gap >90 min restarts from the readings, first 6 h
+      of a segment excluded), residuals per room (bias, RMSE); a
+      bounded equivalent constant-gain correction (±500 W, coordinate
+      search iterated to convergence because rooms are coupled,
+      approximate profile interval floored at ±25 W, at-bound flagged)
+      is estimated only where gates are met (matched room, ≥7 days,
+      ≥100 readings, cadence ≤2 h, coverage ≥50% expected and ≥20%
+      half-hours, ≥100 compared half-hours covering ≥half the observed
+      slots, outside varied ≥3 °C, heating neither always on nor
+      always off) — otherwise "not enough data to fit" with reasons.
+      "Equivalent" is stated plainly: the correction also absorbs a
+      sensor offset, radiator-share or heat-loss-share error, and on a
+      prior-only whole-house model it absorbs whole-house error too
+      (the CLI/dashboard say so). Corrections are never applied or
+      saved automatically; the user may type a plausible one into the
+      dashboard gains (below-0 W totals cannot be typed in — that
+      points elsewhere); whole-house remains the default for advice
+      and alerts; no settings change, old settings load as before.
+      Surfaced as `--check-rooms <file>` (records/applies nothing),
+      `--sample-rooms-temp [file] [days]` (`.json` for JSON; 14-day
+      known-truth fixture, 2-day shows the refusal), a measured-series
+      section on the dashboard rooms card when
+      `buildingmanager-rooms-temp.csv`/`.json` sits next to the
+      settings (hint otherwise), committed example
+      `scenarios/rooms_temp_example.csv` (2-day synthetic). Model now
+      allows negative internal gains (constant heat sink / fitted
+      equivalent); typed assumptions stay 0–2000 W. 52 core + 8
+      desktop tests (3 new core: parse aliases/gaps/duplicates/
+      coverage, known-truth recovery Kitchen +300 W / Bedroom 1
+      −150 W exact on the fixture with corrected RMSE ~0.04 °C and
+      JSON parity, sparse/contextless/unmatched refusal; 1 new
+      desktop: explicit load + report recovery + sparse refusal).
+      Verified live locally: sample + check on the example prior
+      (corrections at the ±500 W bound, flagged, prior-only warning),
+      after `--sample-csv`/`--sample-room-csv`/`--import-csv` fitted
+      whole-house (UA 220) Kitchen +335 W / Bedroom 1 −120 W (truth
+      +300/−150, whole-house fit error absorbed), 2-day sparse refusal
+      with reasons, JSON sample/check, usage/missing-file errors,
+      dashboard card showing the measured section from a file next to
+      the settings, `--rooms` unchanged. Advisory only; nothing is
+      switched, no vendor/control code.
+- [ ] Later: per-room fitting beyond equivalent gains (radiator/UA
+      shares, coupling — needs richer series and identifiability
+      care), LLM supervisor suggestions (bounded, logged), other
       countries.
 
 ## Safety & honesty rules (non-negotiable)

@@ -139,13 +139,40 @@ and the estimate/import outlook all use the edited values, still
 labelled as assumed splits of the whole-house model — not measured,
 not fitted per room; the whole-house model remains the default for
 advice and alerts. Advisory only; nothing is switched.
+Slice 11 (19 Dec 2026): per-room temperature series and an honestly
+gated fit — the assumed split can now be checked against measured
+rooms, with no vendor account, credential or hardware. Export one
+row per reading as CSV or JSON
+(`timestamp_utc,room,temp_c[,t_out_c,heating_w]`; aliases accepted,
+blank = gap never zero, Fahrenheit-looking readings dropped and
+counted, duplicates merged, unmatched rooms reported), then
+`cargo run -p bm-desktop -- --check-rooms <file>` reports per-room
+coverage (span, cadence, % coverage, gaps — never interpolated),
+residuals (bias/RMSE) against the assumed multi-room model simulated
+over the export's outside/heating context, and — only where
+coverage/duration/context gates are met (≥7 days, ≥100 readings,
+decent coverage, context overlapping, outside varied, heating
+sometimes on and sometimes off) — a bounded (±500 W) equivalent
+constant-gain correction per room with an approximate interval.
+Otherwise it says "not enough data to fit" and why. "Equivalent"
+means the correction also absorbs a sensor offset or a
+radiator/heat-loss-share error, so it is suggested, never applied
+automatically; type a plausible one into the dashboard gains
+yourself. Save the export as `buildingmanager-rooms-temp.csv`/`.json`
+next to the settings and the dashboard rooms card shows the same
+check. `--sample-rooms-temp [file] [days]` writes a synthetic
+known-truth export (Kitchen +300 W, Bedroom 1 −150 W vs assumed;
+14 days fits, 2 days shows the refusal);
+`scenarios/rooms_temp_example.csv` is a committed 2-day example.
+The whole-house model remains the default for advice and alerts.
+Advisory only; nothing is switched.
 
 ## Contents
 - `PLAN.md` — product plan and roadmap
-- `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal + multi-room models, UA/C fit, meter-CSV learning loop, safety controller, weather, advisory, alerts, observed-series ingestion
-- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA (incl. rooms card with editable assumed shares/gains/setpoints/coupling, slices 9b/10), `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts [--observed <file>]`, `--check-observed`, `--sample-observed`, `--rooms`, `--sample-rooms`, `--demo`
+- `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal + multi-room models, UA/C fit, meter-CSV learning loop, safety controller, weather, advisory, alerts, observed-series ingestion, per-room series + gated fit
+- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA (incl. rooms card with editable assumed shares/gains/setpoints/coupling, slices 9b/10), `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts [--observed <file>]`, `--check-observed`, `--sample-observed`, `--rooms`, `--sample-rooms`, `--check-rooms`, `--sample-rooms-temp`, `--demo`
 - `apps/mobile/` — iOS + Android plan (PWA now; Tauri config scaffold for slice 7b, unverified on device)
-- `scenarios/` — example presence/heating scenarios (JSON), `observed_example.csv` (slice-8a observed-export example) and `multi_room_example.json` (slice-9a assumed room split)
+- `scenarios/` — example presence/heating scenarios (JSON), `observed_example.csv` (slice-8a observed-export example) `multi_room_example.json` (slice-9a assumed room split) and `rooms_temp_example.csv` (slice-11 synthetic per-room export)
 
 The original Python research simulator was removed on 17 Dec 2026 now the Rust core exists (it remains in git history). Generated output and private meter data are not committed (gitignored).
 
