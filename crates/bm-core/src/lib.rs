@@ -442,6 +442,14 @@ pub struct HouseProfile {
     /// remains the default for advice and alerts. Defaults to the
     /// sample house (front room, kitchen, two bedrooms).
     pub rooms: Vec<RoomShare>,
+    /// Assumed internal-wall coupling between rooms (slice 10):
+    /// conductance in W/K for each pair that exchanges heat. Like the
+    /// room split itself this is an assumption the user can edit on
+    /// the dashboard — not measured, not fitted per room. Defaults to
+    /// the sample house's assumed couplings (four rooms) or a 40 W/K
+    /// neighbour chain (any other room count); a pair absent from the
+    /// list, or present at 0 W/K, exchanges no heat.
+    pub room_couplings: Vec<RoomCoupling>,
 }
 
 impl HouseProfile {
@@ -574,7 +582,7 @@ impl HouseProfile {
              alert_dog_home_threshold_c={:.1}\nalert_frost_threshold_c={:.1}\n\
              alert_quiet_start_hour={:.2}\nalert_quiet_end_hour={:.2}\n\
              alert_repeat_after_hours={:.1}\nalert_hysteresis_c={:.1}\n\
-             room_shares={}\n\
+             room_shares={}\nroom_couplings={}\n\
              prior_ua_w_per_k={:.0}\nprior_tau_hours={:.1}\n",
             self.postcode,
             self.house_type_key(),
@@ -605,6 +613,7 @@ impl HouseProfile {
             self.alerts.repeat_after_hours,
             self.alerts.hysteresis_c,
             room_shares_to_settings(&self.rooms),
+            room_couplings_to_settings(&self.room_couplings),
             self.prior_ua_w_per_k(),
             self.prior_tau_hours(),
         )
@@ -727,6 +736,16 @@ impl HouseProfile {
         let rooms = get("room_shares")
             .and_then(|line| room_shares_from_settings(&line))
             .unwrap_or_else(sample_room_shares);
+        // Slice-10 assumed internal-wall coupling. Absent in every
+        // pre-slice-10 settings file: the couplings those builds used
+        // implicitly apply (sample house for four rooms, 40 W/K
+        // neighbour chain otherwise), so old files behave exactly as
+        // before. A corrupt line falls back to the same defaults,
+        // never blocks loading the profile. An explicitly empty line
+        // is honoured: no coupling between any rooms.
+        let room_couplings = get("room_couplings")
+            .and_then(|line| room_couplings_from_settings(&line, rooms.len()))
+            .unwrap_or_else(|| default_room_couplings(rooms.len()));
         Some(HouseProfile {
             postcode,
             house_type: match get("house_type").as_deref() {
@@ -762,6 +781,7 @@ impl HouseProfile {
             tariff,
             alerts,
             rooms,
+            room_couplings,
         })
     }
 }
@@ -950,7 +970,7 @@ pub fn fit_ua_c(
 
 // ------------------------------------------------------------- multi-room
 //
-// Slices 9a/9b: the multi-room model, ported in idea (not code) from the
+// Slices 9a/9b/10: the multi-room model, ported in idea (not code) from the
 // retired Python prototype (`gas_model_multiroom.py`, removed 17 Dec
 // 2026, in git history). The whole-house single-zone model above stays
 // the default everywhere — advisory, alerts and the learning loop are
@@ -1114,31 +1134,33 @@ impl MultiRoomModel {
     }
 
     /// Build the multi-room model from a (possibly user-edited) assumed
-    /// room split of the whole-house model (slice 9b). Internal-wall
-    /// coupling is not editable yet: the sample house's assumed
-    /// couplings are used for a four-room split (by position — front
-    /// room to kitchen strongest), and a simple 40 W/K chain between
-    /// neighbouring rooms for any other room count. Either way the
-    /// coupling is an assumption, labelled as such wherever shown;
-    /// room shares are validated and must sum to 1 (see
-    /// `normalise_room_shares` for the editing path).
+    /// room split of the whole-house model (slice 9b), with the
+    /// default assumed internal-wall couplings for the room count
+    /// (see `default_room_couplings`). Room shares are validated and
+    /// must sum to 1 (see `normalise_room_shares` for the editing
+    /// path).
     pub fn from_room_shares(
         whole: &ThermalModel,
         shares: &[RoomShare],
     ) -> Result<MultiRoomModel, String> {
+        let couplings = default_room_couplings(shares.len());
+        MultiRoomModel::from_room_shares_and_couplings(whole, shares, &couplings)
+    }
+
+    /// As `from_room_shares`, with explicit (possibly user-edited,
+    /// slice 10) assumed internal-wall couplings. Shares, gains,
+    /// reporting setpoints and couplings are all validated in plain
+    /// English; every one of them remains an assumption, labelled as
+    /// such wherever shown — editing a guess does not make it a
+    /// measurement.
+    pub fn from_room_shares_and_couplings(
+        whole: &ThermalModel,
+        shares: &[RoomShare],
+        couplings: &[RoomCoupling],
+    ) -> Result<MultiRoomModel, String> {
         validate_room_shares(shares)?;
-        let couplings = if shares.len() == 4 {
-            sample_room_couplings()
-        } else {
-            (0..shares.len().saturating_sub(1))
-                .map(|i| RoomCoupling {
-                    a: i,
-                    b: i + 1,
-                    conductance_w_per_k: 40.0,
-                })
-                .collect()
-        };
-        MultiRoomModel::split_whole_house(whole, shares, couplings)
+        validate_room_couplings(couplings, shares.len())?;
+        MultiRoomModel::split_whole_house(whole, shares, couplings.to_vec())
     }
 
     /// Same rooms with every external UA scaled — the uncertainty lens:
@@ -1431,7 +1453,7 @@ impl MultiRoomModel {
 /// The sample house's assumed room split (slice 9a): front room
 /// (thermostat), kitchen and two bedrooms — the retired prototype's
 /// room set and assumed shares. This is the default until the user
-/// edits the shares on the dashboard (slice 9b); assumed, not
+/// edits the assumptions on the dashboard (slices 9b/10); assumed, not
 /// measured, and labelled as such wherever shown.
 pub fn sample_room_shares() -> Vec<RoomShare> {
     let share = |name: &str, house: f64, heating: f64, gain: f64, setpoint: f64| RoomShare {
@@ -1465,6 +1487,102 @@ pub fn sample_room_couplings() -> Vec<RoomCoupling> {
         coupling(1, 3, 20.0),
         coupling(2, 3, 30.0),
     ]
+}
+
+/// The assumed internal-wall couplings used until the user edits them
+/// (slice 10): the sample house's couplings for a four-room split (by
+/// position — front room to kitchen strongest), and a simple 40 W/K
+/// chain between neighbouring rooms for any other room count. These
+/// are exactly the couplings pre-slice-10 builds applied implicitly,
+/// so older settings files behave as before. Assumed, not measured.
+pub fn default_room_couplings(room_count: usize) -> Vec<RoomCoupling> {
+    if room_count == 4 {
+        sample_room_couplings()
+    } else {
+        (0..room_count.saturating_sub(1))
+            .map(|i| RoomCoupling {
+                a: i,
+                b: i + 1,
+                conductance_w_per_k: 40.0,
+            })
+            .collect()
+    }
+}
+
+/// Largest internal-wall conductance the editing path accepts, W/K.
+/// The sample house's strongest coupling (front room to kitchen,
+/// effectively open-plan) is 80 W/K; 500 W/K would be a very large
+/// opening between rooms. Beyond that is a typing error, not a house
+/// — refused rather than simulated. (The thermal model itself
+/// accepts any non-negative conductance; this cap is for assumed
+/// parameters a person types, like the gains/setpoint bounds in
+/// `validate_room_shares`.)
+pub const MAX_ROOM_COUPLING_W_PER_K: f64 = 500.0;
+
+/// Check assumed internal-wall couplings are usable, in plain
+/// English. Zero is allowed (well-insulated internal wall, doors
+/// kept shut — or simply "no heat exchange assumed"); a pair may
+/// also be absent entirely, which means the same.
+pub fn validate_room_couplings(
+    couplings: &[RoomCoupling],
+    room_count: usize,
+) -> Result<(), String> {
+    for (i, c) in couplings.iter().enumerate() {
+        if c.a >= room_count || c.b >= room_count {
+            return Err("internal-wall coupling refers to a room that does not exist".to_string());
+        }
+        if c.a == c.b {
+            return Err("a room cannot be coupled to itself".to_string());
+        }
+        if !c.conductance_w_per_k.is_finite()
+            || !(0.0..=MAX_ROOM_COUPLING_W_PER_K).contains(&c.conductance_w_per_k)
+        {
+            return Err(format!(
+                "internal-wall coupling must be between 0 and {MAX_ROOM_COUPLING_W_PER_K:.0} W/K"
+            ));
+        }
+        let dup = couplings[..i]
+            .iter()
+            .any(|o| (o.a == c.a && o.b == c.b) || (o.a == c.b && o.b == c.a));
+        if dup {
+            return Err("duplicate internal-wall coupling between the same two rooms".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Settings-file encoding of the assumed internal-wall couplings
+/// (slice 10), one line: `a-b:conductance_w_per_k` per pair (room
+/// indices into the `room_shares` order), pairs separated by `;`.
+/// An empty list encodes as an empty line, meaning no coupling.
+pub fn room_couplings_to_settings(couplings: &[RoomCoupling]) -> String {
+    couplings
+        .iter()
+        .map(|c| format!("{}-{}:{:.1}", c.a, c.b, c.conductance_w_per_k))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Parse the settings line back. `None` on anything unusable — the
+/// caller falls back to `default_room_couplings`, so a corrupt or
+/// hand-edited line never blocks loading the profile (same rule as
+/// `room_shares`). An empty line is usable and means no coupling.
+pub fn room_couplings_from_settings(line: &str, room_count: usize) -> Option<Vec<RoomCoupling>> {
+    if line.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let mut couplings = Vec::new();
+    for part in line.split(';') {
+        let (pair, conductance) = part.split_once(':')?;
+        let (a, b) = pair.split_once('-')?;
+        couplings.push(RoomCoupling {
+            a: a.trim().parse().ok()?,
+            b: b.trim().parse().ok()?,
+            conductance_w_per_k: conductance.trim().parse().ok()?,
+        });
+    }
+    validate_room_couplings(&couplings, room_count).ok()?;
+    Some(couplings)
 }
 
 /// Check an assumed room split is usable, in plain English. House
@@ -5714,6 +5832,7 @@ mod tests {
             tariff: Tariff::flat(6.5, 30.0, "test tariff"),
             alerts: AlertSettings::default(),
             rooms: sample_room_shares(),
+            room_couplings: sample_room_couplings(),
         }
     }
 
@@ -7430,5 +7549,213 @@ mod tests {
             setpoint_c: None,
         }];
         assert!(MultiRoomModel::from_room_shares(&whole, &raw).is_err());
+    }
+
+    // ------------------------------------- slice 10 room assumptions
+
+    #[test]
+    fn room_couplings_settings_roundtrip_legacy_and_corrupt() {
+        // Edited couplings, gains and setpoints survive the settings
+        // file together.
+        let mut p = stone_house();
+        p.rooms[1].internal_gain_w = 250.0;
+        p.rooms[1].setpoint_c = None;
+        p.rooms[2].setpoint_c = Some(17.5);
+        p.room_couplings = vec![
+            RoomCoupling {
+                a: 0,
+                b: 1,
+                conductance_w_per_k: 12.5,
+            },
+            RoomCoupling {
+                a: 0,
+                b: 2,
+                conductance_w_per_k: 0.0,
+            },
+            RoomCoupling {
+                a: 2,
+                b: 3,
+                conductance_w_per_k: 45.0,
+            },
+        ];
+        let text = p.to_settings();
+        assert!(
+            text.contains("room_couplings=0-1:12.5;0-2:0.0;2-3:45.0"),
+            "{text}"
+        );
+        let back = HouseProfile::from_settings(&text).expect("roundtrip");
+        assert_eq!(back.room_couplings, p.room_couplings);
+        assert_eq!(back.rooms[1].internal_gain_w, 250.0);
+        assert_eq!(back.rooms[1].setpoint_c, None);
+        assert_eq!(back.rooms[2].setpoint_c, Some(17.5));
+        // No coupling at all is a legitimate edited assumption and
+        // round-trips as an explicitly empty line.
+        p.room_couplings = Vec::new();
+        let text = p.to_settings();
+        assert!(text.contains("room_couplings=\n"), "{text}");
+        let back = HouseProfile::from_settings(&text).expect("empty couplings");
+        assert!(back.room_couplings.is_empty());
+        // Pre-slice-10 settings (no room_couplings line) load with
+        // exactly the couplings those builds applied implicitly:
+        // sample couplings for the four-room sample split...
+        let legacy = "postcode=SY23 1AA\nbedrooms=3\ncomfort_c=20.5\n";
+        let loaded = HouseProfile::from_settings(legacy).expect("legacy loads");
+        assert_eq!(loaded.room_couplings, sample_room_couplings());
+        // ...and the 40 W/K neighbour chain for a custom room count
+        // saved by a slice-9b build.
+        let nine_b = "postcode=SY23 1AA\nbedrooms=3\n\
+                      room_shares=Front room|0.5000|0.6000|80|21.0;Kitchen|0.3000|0.2500|150|20.0;Bedroom|0.2000|0.1500|10|\n";
+        let loaded = HouseProfile::from_settings(nine_b).expect("9b loads");
+        assert_eq!(loaded.rooms.len(), 3);
+        assert_eq!(loaded.room_couplings, default_room_couplings(3));
+        assert_eq!(loaded.room_couplings.len(), 2);
+        assert!(loaded
+            .room_couplings
+            .iter()
+            .all(|c| c.conductance_w_per_k == 40.0));
+        // Corrupt room_couplings lines fall back to the defaults; the
+        // rest of the profile (including edited shares) still loads.
+        for corrupt_line in [
+            "room_couplings=nonsense",
+            "room_couplings=0-9:40.0",
+            "room_couplings=0-0:40.0",
+            "room_couplings=0-1:-5.0",
+            "room_couplings=0-1:9999.0",
+            "room_couplings=0-1:40.0;1-0:30.0",
+            "room_couplings=0-1:abc",
+        ] {
+            let corrupt = format!("postcode=SY23 1AA\nbedrooms=3\n{corrupt_line}\n");
+            let loaded = HouseProfile::from_settings(&corrupt).expect("corrupt loads");
+            assert_eq!(
+                loaded.room_couplings,
+                sample_room_couplings(),
+                "{corrupt_line}"
+            );
+            assert_eq!(loaded.rooms, sample_room_shares(), "{corrupt_line}");
+            assert_eq!(loaded.bedrooms, 3);
+        }
+    }
+
+    #[test]
+    fn edited_couplings_gains_and_setpoint_match_known_truth() {
+        // Known truth, worked by hand. Whole house UA 100 W/K split
+        // evenly (50 W/K per room); all 2,000 W of heat into room A;
+        // edited internal gains 500 W in room B; edited coupling
+        // 50 W/K; outside 0 °C. Balance:
+        //   100 Ta - 50 Tb = 2000,  -50 Ta + 100 Tb = 500
+        // giving Ta = 30 °C, Tb = 20 °C exactly.
+        let whole = ThermalModel {
+            ua_w_per_k: 100.0,
+            c_j_per_k: 20.0e6,
+        };
+        let shares = vec![
+            RoomShare {
+                name: "Heated".to_string(),
+                house_share: 0.5,
+                heating_share: 1.0,
+                internal_gain_w: 0.0,
+                setpoint_c: Some(20.0),
+            },
+            RoomShare {
+                name: "Other".to_string(),
+                house_share: 0.5,
+                heating_share: 0.0,
+                internal_gain_w: 500.0,
+                setpoint_c: Some(21.0),
+            },
+        ];
+        let coupled = MultiRoomModel::from_room_shares_and_couplings(
+            &whole,
+            &shares,
+            &[RoomCoupling {
+                a: 0,
+                b: 1,
+                conductance_w_per_k: 50.0,
+            }],
+        )
+        .unwrap();
+        // Edited gains/setpoints are carried into the model as given.
+        assert_eq!(coupled.rooms[1].internal_gain_w, 500.0);
+        assert_eq!(coupled.rooms[1].setpoint_c, Some(21.0));
+        let steady = coupled.steady_state_c(0.0, 2000.0).unwrap();
+        assert!((steady[0] - 30.0).abs() < 1e-9, "{steady:?}");
+        assert!((steady[1] - 20.0).abs() < 1e-9, "{steady:?}");
+        // Same house with the coupling edited to zero: each room
+        // stands alone — A: 2000/50 = 40 °C, B: 500/50 = 10 °C.
+        // Coupling is what moves heat from A to B above.
+        let uncoupled = MultiRoomModel::from_room_shares_and_couplings(
+            &whole,
+            &shares,
+            &[RoomCoupling {
+                a: 0,
+                b: 1,
+                conductance_w_per_k: 0.0,
+            }],
+        )
+        .unwrap();
+        let steady = uncoupled.steady_state_c(0.0, 2000.0).unwrap();
+        assert!((steady[0] - 40.0).abs() < 1e-9, "{steady:?}");
+        assert!((steady[1] - 10.0).abs() < 1e-9, "{steady:?}");
+        // Reporting setpoint: B sits at its 20 °C steady state, below
+        // its edited 21 °C reporting setpoint, so a long run counts
+        // (nearly) every hour below it. Reporting only — nothing is
+        // switched to chase it.
+        let sim = coupled
+            .simulate(&[20.0, 20.0], &[0.0; 48], &[2000.0; 48], 1.0)
+            .unwrap();
+        let summaries = coupled.summarise(&sim, 7.0);
+        assert_eq!(summaries[1].hours_below_setpoint, Some(48.0));
+        // Nonsense refused in plain English, never simulated.
+        for bad in [
+            vec![RoomCoupling {
+                a: 0,
+                b: 1,
+                conductance_w_per_k: -1.0,
+            }],
+            vec![RoomCoupling {
+                a: 0,
+                b: 1,
+                conductance_w_per_k: 501.0,
+            }],
+            vec![RoomCoupling {
+                a: 0,
+                b: 1,
+                conductance_w_per_k: f64::NAN,
+            }],
+            vec![RoomCoupling {
+                a: 0,
+                b: 0,
+                conductance_w_per_k: 10.0,
+            }],
+            vec![RoomCoupling {
+                a: 0,
+                b: 5,
+                conductance_w_per_k: 10.0,
+            }],
+            vec![
+                RoomCoupling {
+                    a: 0,
+                    b: 1,
+                    conductance_w_per_k: 10.0,
+                },
+                RoomCoupling {
+                    a: 1,
+                    b: 0,
+                    conductance_w_per_k: 10.0,
+                },
+            ],
+        ] {
+            assert!(
+                MultiRoomModel::from_room_shares_and_couplings(&whole, &shares, &bad).is_err(),
+                "{bad:?}"
+            );
+        }
+        // Implausible edited gains/setpoints refused too.
+        let mut bad_gain = shares.clone();
+        bad_gain[1].internal_gain_w = 2001.0;
+        assert!(normalise_room_shares(&bad_gain).is_err());
+        let mut bad_setpoint = shares.clone();
+        bad_setpoint[1].setpoint_c = Some(31.0);
+        assert!(normalise_room_shares(&bad_setpoint).is_err());
     }
 }

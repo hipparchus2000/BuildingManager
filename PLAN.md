@@ -26,15 +26,16 @@ crates/bm-core/      pure Rust, zero dependencies
                      standing charge, dated UK price-cap defaults
   wizard             onboarding step machine (same steps every shell)
   thermal            single-zone model + UA/C least-squares identification
-  multiroom          multi-room model (slices 9a/9b): one node per
-                     room (own UA/C, radiator share, internal
+  multiroom          multi-room model (slices 9a/9b/10): one node
+                     per room (own UA/C, radiator share, internal
                      gains, reporting setpoint), inter-room
                      coupling conductance, whole-house split
                      preserving total UA/C, exact steady state,
                      energy accounting, frost-risk summary;
-                     assumed splits (sample house by default,
-                     user-editable shares persisted in settings,
-                     slice 9b), whole-house stays the default
+                     assumed splits (sample house by default;
+                     shares, gains, setpoints and coupling all
+                     user-editable, persisted in settings,
+                     slices 9b/10), whole-house stays the default
   controller         deterministic, clamped 12–22 °C, anti-short-cycle
   weather            postcodes.io + Open-Meteo URL builders / parsers,
                      forecast + daily summaries, synthetic fallback
@@ -77,10 +78,11 @@ crates/bm-desktop/   Windows/Mac/Linux binary
                      heating-failure check; records nothing
   --sample-observed  fresh synthetic observed export ending now
   --rooms            multi-room view: assumed room split of the
-                     whole-house model (saved shares), synthetic
-                     week, ±uncertainty; dashboard rooms card
-                     (slice 9b) shows the same model on the live
-                     forecast with editable share percentages
+                     whole-house model (saved assumptions),
+                     synthetic week, ±uncertainty; dashboard
+                     rooms card (slices 9b/10) shows the same
+                     model on the live forecast with editable
+                     shares/gains/setpoints/coupling
   --sample-rooms     sample multi-room scenario JSON
   --sample-csv       synthetic known-truth meter data (no account needed)
   --sample-room-csv  matching synthetic room-temperature log
@@ -369,6 +371,49 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
       forecast, share edit POST saved + rescaled (50%→45% of 110) and
       reflected in card/CLI/estimate, invalid edit refused unchanged.
       Advisory only; nothing is switched, no vendor/control code.
+- [x] **Slice 10 (19 Dec 2026):** the remaining assumed multi-room
+      parameters editable — the stated 9b limits, closed. Dashboard
+      rooms card form now edits, alongside the share percentages,
+      per-room internal gains (W, average cooking/people/appliances),
+      per-room reporting setpoints (°C, blank = none, reporting only —
+      never drives heating) and internal-wall coupling conductance
+      (W/K) for every pair of rooms (0 = shut off/well insulated,
+      bigger = doors open/open plan), following the 9b pattern exactly:
+      saved house only (example house cannot be saved into setup by
+      accident), nonsense refused saving nothing (gains 0–2000 W,
+      setpoints 5–30 °C, coupling 0–500 W/K, partial coupling sets
+      refused rather than silently zeroing forgotten pairs),
+      percentages still rescaled to 100%. Persistence:
+      `HouseProfile.room_couplings` saved as a `room_couplings=`
+      settings line (gains/setpoints already rode in `room_shares=`);
+      backward compatible — pre-slice-10 settings load with exactly
+      the couplings earlier builds applied implicitly (sample house
+      for four rooms, 40 W/K neighbour chain otherwise), a corrupt
+      `room_couplings` line falls back to those defaults and never
+      blocks the profile, an explicitly empty line (no coupling
+      anywhere) is honoured. `--rooms`, the dashboard card and the
+      estimate/import outlook all run on the edited values (the
+      thermostat room's reporting setpoint is no longer silently
+      overridden by the comfort temperature, so hours-below-setpoint
+      is measured against what the user edited); wizard re-runs and
+      the estimate page carry couplings over with the shares.
+      Labelling stays plain: shares, gains, setpoints and coupling
+      are assumed splits of the whole-house model, not measured and
+      not fitted per room; whole-house remains the default for advice
+      and alerts. 49 core + 7 desktop tests (2 new core:
+      coupling settings round-trip/legacy/corrupt/empty, edited
+      coupling+gains+setpoint known-truth steady state 30/20 °C vs
+      40/10 °C uncoupled + refusals; 1 new desktop: full-form edit
+      persists and changes the simulation, eight nonsense variants
+      refused). Verified live locally: legacy settings `--rooms`
+      unchanged (front 15.8–20.7 °C), dashboard edit POST saved
+      (kitchen gains 120→300 W, setpoint cleared, front–kitchen
+      coupling 80→10 W/K) and reflected in card, `--rooms` CLI
+      (kitchen max 19.6→20.5 °C) and estimate outlook, invalid edit
+      refused with settings byte-identical, example-house POST
+      refused creating no settings file. Advisory only; nothing is
+      switched, no vendor/control code. Per-room fitting still waits
+      for per-room temperature series.
 - [ ] Later: per-room parameter fitting (needs per-room temperature
       series), LLM supervisor suggestions (bounded, logged), other
       countries.
