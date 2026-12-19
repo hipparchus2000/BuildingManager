@@ -43,7 +43,9 @@ crates/bm-core/      pure Rust, zero dependencies
                      window, learning/room-series data gaps, fitted
                      equivalent-gain correction worth typing in
                      (superseded by a fitted slice-13 joint share
-                     split where earned); each with evidence,
+                     split, with slice-14 fitted coupling named in
+                     the same suggestion, where earned); each with
+                     evidence,
                      uncertainty, validity
                      window, setpoints clamped 12–22 °C, explicit
                      "suggestion only — nothing is switched";
@@ -80,7 +82,25 @@ crates/bm-core/      pure Rust, zero dependencies
                      corrections bounded (±15 points, ±500 W —
                      at-bound refused), otherwise "not
                      identifiable from this series" with reasons;
-                     typed values suggested, never applied
+                     typed values suggested, never applied.
+                     Slice 14 extends the same joint fit with
+                     internal-wall coupling conductances (assumed
+                     values as start, bounded assumed
+                     ±max(40 W/K, assumed) inside 0–500 W/K),
+                     gated harder: every pair's rooms must have
+                     differed (RMS ≥0.5 °C, variation ≥0.15 °C —
+                     one unexcited pair refuses the whole coupling
+                     suggestion, since a pair held at a wrong
+                     assumed value contaminates the rest),
+                     coupling standard errors ≤12 W/K, coupling
+                     correlation ≤0.999, at-bound refused, a
+                     material move (≥10 W/K) and a material
+                     simulated-RMSE improvement over the slice-13
+                     coupling-assumed fit required, deterministic
+                     multi-start dispersion (starts converging to
+                     different splits fitting almost equally well)
+                     refused; otherwise coupling stays assumed and
+                     the slice-13 result stands
   controller         deterministic, clamped 12–22 °C, anti-short-cycle
   weather            postcodes.io + Open-Meteo URL builders / parsers,
                      forecast + daily summaries, synthetic fallback
@@ -131,8 +151,9 @@ crates/bm-desktop/   Windows/Mac/Linux binary
   --sample-rooms     sample multi-room scenario JSON
   --check-rooms      validate a per-room temperature export +
                      coverage/residuals/gated correction report
-                     incl. slice-13 joint share fit or its
-                     refusal reasons; records/applies nothing;
+                     incl. slice-13 joint share fit and slice-14
+                     joint coupling fit, or their refusal reasons;
+                     records/applies nothing;
                      dashboard rooms card shows the same check
                      when buildingmanager-rooms-temp.csv/.json
                      sits next to the settings
@@ -143,6 +164,12 @@ crates/bm-desktop/   Windows/Mac/Linux binary
                      radiator 30/28/26/16%, gains
                      100/250/20/80 W), heating varied in blocks
                      so shares are identifiable
+  --sample-room-couplings synthetic per-room export whose truth is
+                     different internal-wall coupling (10/65/5/
+                     55/40/5 W/K vs assumed 80/40/40/20/20/30),
+                     rooms driven apart, 72-hour heating blocks,
+                     28 days by default so coupling is
+                     identifiable
   --suggestions      bounded supervisor suggestions (slice 12):
                      preview records nothing; --record appends
                      shown suggestions to the append-only
@@ -645,10 +672,71 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
       recorded nothing; dashboard card showed the same fit.
       Advisory only; nothing is switched, no vendor/control/LLM
       code.
-- [ ] Later: per-room coupling fitting and UA-vs-C share separation
-      (needs richer series and identifiability care beyond slice
-      13), LLM rephrasing of slice-12 suggestions (needs Jeff/a
-      vendor; rules/bounds/log already in place), other countries.
+- [x] **Slice 14 (19 Dec 2026):** per-room internal-wall coupling
+      fitting — the "Later" item, gated harder than slice 13 because
+      coupling is the weakest signal in the model (heat flow is
+      conductance × room temperature difference, and shares/gains
+      absorb it readily: with the assumed split's near-equal room
+      temperatures, a moderate coupling truth was absorbed to the
+      sensor-noise floor by shares/gains alone, which is why the
+      gates below exist). The slice-13 joint simulation-error fit
+      is extended with coupling conductances for the existing
+      assumed pairs (assumed values as start, bounded assumed
+      ±max(40 W/K, assumed) inside the 0–500 W/K typed range;
+      deterministic multi-start — assumed, coupling quartered,
+      coupling raised — because a single start stalls in flat
+      valleys/glued-room optima, and starts converging to different
+      splits that fit almost equally well is itself a refusal).
+      Gates, all required on top of every slice-13 gate or the
+      report says coupling is "not identifiable from this series"
+      with reasons and the slice-13 share fit stands: every pair's
+      rooms actually differed over ≥300 shared half-hours (RMS
+      difference ≥0.5 °C, variation ≥0.15 °C, ≥3% of slots at least
+      1 °C apart — one unexcited pair refuses the whole coupling
+      suggestion, since a pair held at a wrong assumed value
+      contaminates the freed couplings/shares while still looking
+      precise), coupling standard errors ≤12 W/K, coupling
+      parameter correlation ≤0.999, no fitted value at its
+      correction bound, at least one conductance moves ≥10 W/K, and
+      freeing coupling materially improves simulated RMSE over the
+      slice-13 coupling-assumed fit (≥0.01 °C and ≥5%; a share fit
+      already at the noise floor refuses coupling without a second
+      fit). Intervals floored at ±10 W/K, statistical only. Typed
+      coupling values suggested (with the shares/gains fitted
+      alongside — type together or not at all), never applied or
+      saved; whole-house remains the default; no settings change.
+      Surfaced in `--check-rooms` and the dashboard rooms card
+      (same report; no report-JSON surface exists — JSON is an
+      input format, fitted from identically), a slice-12 suggestion
+      naming typed coupling when material (≥15 W/K), and
+      `--sample-room-couplings [file] [days]` synthetic known-truth
+      coupling (10/65/5/55/40/5 W/K vs assumed 80/40/40/20/20/30,
+      split driving rooms apart, 72-hour heating blocks and wide
+      outside swings, 28 days by default — coupling needs richer,
+      longer evidence than shares, and the fixture says so).
+      Optimiser: forward-difference Jacobian in the search
+      (central at the optimum for covariance), trajectory-free
+      Euler stepper replicating `simulate` arithmetic for the fit
+      searches. 62 core + 9 desktop tests (2 new core: 28-day
+      known-truth recovery incl. JSON — couplings within 15 W/K,
+      intervals covering truth, shares/gains recovered alongside,
+      joint RMSE beating coupling-assumed; equal-room-temperatures,
+      2-day sparse, no-assumed-couplings and share-fixture
+      already-explained refusals; suggestion naming in the existing
+      suggestions test; 1 desktop test extended through
+      `--check-rooms`). Verified live locally: sample-csv/room/
+      import fitted whole house (UA 220) + `--sample-room-couplings`
+      + `--check-rooms` recovered coupling 13/61/5/57/40/1 W/K
+      (truth above), RMSE 0.04 vs 0.23 °C coupling-assumed, totals
+      scale 95%/95% diagnostic; 2-day refusal with reasons;
+      `--suggestions` preview named the typed split and coupling
+      and recorded nothing; dashboard card showed the same fit.
+      Advisory only; nothing is switched, no vendor/control/LLM
+      code.
+- [ ] Later: UA-vs-C share separation (needs richer series and
+      identifiability care beyond slices 13–14), LLM rephrasing of
+      slice-12 suggestions (needs Jeff/a vendor; rules/bounds/log
+      already in place), other countries.
 
 ## Safety & honesty rules (non-negotiable)
 

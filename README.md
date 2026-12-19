@@ -237,11 +237,37 @@ synthetic export whose truth is a different split (house
 varied in blocks so the shares are identifiable), then
 `--check-rooms` on it. The whole-house model remains the default
 for advice and alerts. Advisory only; nothing is switched.
+Slice 14 (19 Dec 2026): per-room internal-wall coupling fitting —
+the same joint fit can now free the coupling conductances between
+rooms, gated harder still because coupling is the weakest signal
+(heat flow is conductance × temperature difference, and shares and
+gains absorb it readily). Fitted values are bounded around the
+assumed coupling, and every pair's rooms must actually have
+differed in temperature (one pair at near-equal temperatures
+refuses the whole coupling suggestion — a pair held at a wrong
+assumed value contaminates the rest), each conductance must be
+pinned to ±12 W/K standard error, none may sit at its correction
+bound, different optimiser starting points must not converge to
+different splits that fit equally well, and freeing coupling must
+materially improve the simulated RMSE over the slice-13 fit that
+held it assumed. Otherwise `--check-rooms` (and the dashboard
+rooms card) says coupling is not identifiable from this series
+and why, and the assumed coupling stays an assumption. Fitted
+coupling is suggested typed values only, never applied, to be
+typed in with the shares/gains fitted alongside it; a material
+change also appears in the supervisor suggestion. Try
+`cargo run -p bm-desktop -- --sample-room-couplings` for a
+synthetic export whose truth is different coupling (10/65/5/55/
+40/5 W/K vs assumed 80/40/40/20/20/30 W/K, rooms driven apart,
+72-hour heating blocks, 28 days by default — coupling needs
+richer, longer evidence than shares), then `--check-rooms` on it.
+The whole-house model remains the default for advice and alerts.
+Advisory only; nothing is switched.
 
 ## Contents
 - `PLAN.md` — product plan and roadmap
-- `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal + multi-room models, UA/C fit, meter-CSV learning loop, safety controller, weather, advisory, alerts, observed-series ingestion, per-room series + gated equivalent-gain and joint radiator/house-share fits, bounded supervisor suggestions + append-only log
-- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA (incl. rooms card with editable assumed shares/gains/setpoints/coupling, slices 9b/10), `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts [--observed <file>]`, `--check-observed`, `--sample-observed`, `--rooms`, `--sample-rooms`, `--check-rooms`, `--sample-rooms-temp`, `--sample-room-shares`, `--suggestions [--record|--log]`, `--demo`
+- `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal + multi-room models, UA/C fit, meter-CSV learning loop, safety controller, weather, advisory, alerts, observed-series ingestion, per-room series + gated equivalent-gain, joint radiator/house-share and internal-wall coupling fits, bounded supervisor suggestions + append-only log
+- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA (incl. rooms card with editable assumed shares/gains/setpoints/coupling, slices 9b/10), `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts [--observed <file>]`, `--check-observed`, `--sample-observed`, `--rooms`, `--sample-rooms`, `--check-rooms`, `--sample-rooms-temp`, `--sample-room-shares`, `--sample-room-couplings`, `--suggestions [--record|--log]`, `--demo`
 - `apps/mobile/` — iOS + Android plan (PWA now; Tauri config scaffold for slice 7b, unverified on device)
 - `scenarios/` — example presence/heating scenarios (JSON), `observed_example.csv` (slice-8a observed-export example) `multi_room_example.json` (slice-9a assumed room split) and `rooms_temp_example.csv` (slice-11 synthetic per-room export)
 
