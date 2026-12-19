@@ -65,6 +65,16 @@
 //!   buildingmanager --sample-rooms-temp [file] [days]
 //!                              write a synthetic per-room export with
 //!                              known truth (.json for JSON)
+//!   buildingmanager --suggestions [--record] [postcode]
+//!                              bounded supervisor suggestions (slice
+//!                              12): deterministic rules over the
+//!                              advisory/alerts/learning/tariff/rooms
+//!                              evidence, no LLM/network/control;
+//!                              preview records nothing, --record
+//!                              appends shown suggestions to the
+//!                              append-only log (anti-nag)
+//!   buildingmanager --suggestions --log [n]
+//!                              view recent recorded suggestions
 //!
 //! Settings live in `buildingmanager-settings.txt` next to the binary's
 //! working directory (override with BUILDINGMANAGER_SETTINGS). Advisory
@@ -92,6 +102,7 @@ fn main() {
         ),
         Some("--tariff") => tariff_cli(),
         Some("--alerts") => alerts_cli(&args[2..]),
+        Some("--suggestions") => suggestions_cli(&args[2..]),
         Some("--check-observed") => check_observed_cli(args.get(2).map(|s| s.as_str())),
         Some("--sample-observed") => sample_observed_cli(args.get(2).map(|s| s.as_str())),
         Some("--import-csv") => import_csv_cli(
@@ -111,7 +122,7 @@ fn main() {
             bright_fetch_cli(&profile, days.clamp(1, 366));
         }
         Some("--help") | Some("-h") => {
-            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --tariff   tariff in use + dated UK price-cap defaults\n  buildingmanager --alerts [postcode] [--observed <file>]   house-cold/dog-home/frost alert check (records sent alerts, anti-nag); observed export adds the heating-failure check\n  buildingmanager --check-observed <file>   validate a read-only observed CSV/JSON export (timestamp_utc,indoor_c,heating_on,fuel_kwh) and preview the heating-failure check\n  buildingmanager --sample-observed [file]   write a fresh synthetic observed export ending now (.json for JSON)\n  buildingmanager --demo    advisory demo, synthetic weather\n  buildingmanager --rooms    multi-room view (assumed room split — edit shares/gains/setpoints/coupling on the dashboard — synthetic week, advisory only)\n  buildingmanager --sample-rooms [file]   write sample multi-room scenario JSON\n  buildingmanager --check-rooms <file>   validate a per-room temperature CSV/JSON export (timestamp_utc,room,temp_c[,t_out_c,heating_w]): coverage, residuals vs the assumed room split, bounded correction only where gates are met; records/applies nothing\n  buildingmanager --sample-rooms-temp [file] [days]   write synthetic per-room export with known truth (.json for JSON)");
+            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --tariff   tariff in use + dated UK price-cap defaults\n  buildingmanager --alerts [postcode] [--observed <file>]   house-cold/dog-home/frost alert check (records sent alerts, anti-nag); observed export adds the heating-failure check\n  buildingmanager --check-observed <file>   validate a read-only observed CSV/JSON export (timestamp_utc,indoor_c,heating_on,fuel_kwh) and preview the heating-failure check\n  buildingmanager --sample-observed [file]   write a fresh synthetic observed export ending now (.json for JSON)\n  buildingmanager --demo    advisory demo, synthetic weather\n  buildingmanager --rooms    multi-room view (assumed room split — edit shares/gains/setpoints/coupling on the dashboard — synthetic week, advisory only)\n  buildingmanager --sample-rooms [file]   write sample multi-room scenario JSON\n  buildingmanager --check-rooms <file>   validate a per-room temperature CSV/JSON export (timestamp_utc,room,temp_c[,t_out_c,heating_w]): coverage, residuals vs the assumed room split, bounded correction only where gates are met; records/applies nothing\n  buildingmanager --sample-rooms-temp [file] [days]   write synthetic per-room export with known truth (.json for JSON)\n  buildingmanager --suggestions [--record] [postcode]   bounded supervisor suggestions from advisory/alerts/learning/tariff/rooms evidence (deterministic rules, no LLM/network; suggestion only — nothing is switched); preview records nothing, --record appends shown suggestions to the append-only log (anti-nag)\n  buildingmanager --suggestions --log [n]   view recent recorded suggestions");
         }
         _ => wizard_cli(),
     }
@@ -769,6 +780,361 @@ fn alerts_card_html(
         "<div class=card><h2>Alerts — house cold / dog home / frost / heating check</h2><p>{}.</p><ul>{items}</ul>{}<p><small>Preview only: viewing this page never sends or consumes an alert. <code>buildingmanager --alerts</code> is the check that records sent alerts (anti-nag); phone push arrives with the native shells (slice 7b). Advisory only — an alert suggests starting heat, it never switches anything.</small></p></div>",
         esc(&profile.alerts.describe()),
         observed_block_html(observed_load)
+    )
+}
+
+// ------------------------------------------------- suggestions (12)
+//
+// Slice 12: supervisor suggestions — deterministic rules in bm-core
+// over the advisory/alerts/learning/tariff/rooms evidence, bounded,
+// logged, suggestion-only. No LLM, vendor, account, network or
+// control path: a future LLM may only rephrase what the engine has
+// already decided. `--suggestions` previews and records nothing;
+// `--suggestions --record` appends the shown suggestions to the
+// append-only log next to the settings (anti-nag); `--suggestions
+// --log` views recent entries. The dashboard card previews only —
+// viewing never consumes anti-nag state, as with alerts.
+
+fn suggestion_log_path() -> String {
+    if let Ok(p) = std::env::var("BUILDINGMANAGER_SUGGESTION_LOG") {
+        return p;
+    }
+    observed_path_next_to_settings("buildingmanager-suggestion-log.txt")
+}
+
+/// Tolerant load: missing/corrupt log is an empty log (corrupt lines
+/// counted by bm-core), never a reason to block the profile.
+fn load_suggestion_log_from(path: &str) -> SuggestionLog {
+    std::fs::read_to_string(path)
+        .map(|text| SuggestionLog::from_text(&text))
+        .unwrap_or_default()
+}
+
+fn load_suggestion_log() -> SuggestionLog {
+    load_suggestion_log_from(&suggestion_log_path())
+}
+
+/// Append recorded entries to the log (creating it with its header).
+/// Append-only: existing entries are never rewritten.
+fn record_suggestion_entries_to(
+    path: &str,
+    entries: &[SuggestionLogEntry],
+) -> Result<usize, String> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let needs_header = std::fs::metadata(path)
+        .map(|m| m.len() == 0)
+        .unwrap_or(true);
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("could not open suggestion log {path} ({e})"))?;
+    if needs_header {
+        file.write_all(suggestion_log_header().as_bytes())
+            .map_err(|e| format!("could not write suggestion log {path} ({e})"))?;
+    }
+    file.write_all(format_suggestion_log_entries(entries).as_bytes())
+        .map_err(|e| format!("could not write suggestion log {path} ({e})"))?;
+    Ok(entries.len())
+}
+
+fn fmt_epoch_hours(epoch_hours: f64) -> String {
+    epoch_minutes_to_iso((epoch_hours * 60.0) as i64)
+        .replace('T', " ")
+        .replace("+00:00", " UTC")
+}
+
+/// Evaluate suggestions for a profile+forecast against a log. Gathers
+/// the existing evidence: advisory outlook, firing alert kinds (so a
+/// cold/frost alert suppresses the duplicate heat-start suggestion),
+/// assumed-split room summaries, and the slice-11 per-room report
+/// when an export sits next to the settings. Returns suggestions,
+/// entries to append *only* on explicit record, and plain-English
+/// notes about evidence that could not be loaded.
+fn evaluate_suggestions_for(
+    profile: &HouseProfile,
+    forecast: &Forecast,
+    learned: Option<&LearnedModel>,
+    log: &SuggestionLog,
+) -> (Vec<Suggestion>, Vec<SuggestionLogEntry>, Vec<String>) {
+    let mut notes = Vec::new();
+    let (model, learning) = match learned {
+        Some(l) => (l.model, l.learning_state()),
+        None => (
+            ThermalModel::from_profile(profile),
+            LearningState::prior_only(),
+        ),
+    };
+    let outlook = advisory_outlook_with_learning(profile, &model, forecast, &learning);
+    let (alerts, _next_state) = evaluate_profile_alerts(profile, forecast, learned, None);
+    let firing: Vec<AlertKind> = alerts.iter().map(|a| a.kind).collect();
+    let summaries = match run_rooms(profile, &model, learning.uncertainty_pct, forecast) {
+        Ok(run) => run.summaries,
+        Err(e) => {
+            notes.push(format!(
+                "Room evidence unavailable ({e}); whole-house suggestions still apply."
+            ));
+            Vec::new()
+        }
+    };
+    let report = match load_room_series(None) {
+        None => None,
+        Some(Err(e)) => {
+            notes.push(format!(
+                "{e} Per-room suggestions cannot use it; other suggestions still apply."
+            ));
+            None
+        }
+        Some(Ok((_path, import))) => {
+            match MultiRoomModel::from_room_shares_and_couplings(
+                &model,
+                &profile.rooms,
+                &profile.room_couplings,
+            ) {
+                Ok(room_model) => Some(assess_room_series(
+                    &import,
+                    &room_model,
+                    profile.heating.typical_output_watts(),
+                )),
+                Err(e) => {
+                    notes.push(format!(
+                        "Per-room evidence unavailable ({e}); other suggestions still apply."
+                    ));
+                    None
+                }
+            }
+        }
+    };
+    let inputs = suggestion_inputs_from(
+        profile,
+        &outlook,
+        learned,
+        &firing,
+        &summaries,
+        report.as_ref(),
+        now_epoch_hours(),
+    );
+    let (suggestions, entries) = evaluate_suggestions(&inputs, log);
+    (suggestions, entries, notes)
+}
+
+fn suggestion_delivery_label(delivery: SuggestionDelivery) -> &'static str {
+    match delivery {
+        SuggestionDelivery::ShowNow => "SUGGESTION",
+        SuggestionDelivery::HeldQuietHours => "held for quiet hours",
+        SuggestionDelivery::AlreadySuggested => "already suggested (anti-nag)",
+    }
+}
+
+/// `--suggestions [--record] [postcode]` / `--suggestions --log [n]`:
+/// bounded supervisor suggestions from the existing evidence.
+/// Preview by default (records nothing, anti-nag untouched);
+/// `--record` appends shown suggestions to the log; `--log` views
+/// recent log entries without fetching a forecast.
+fn suggestions_cli(rest: &[String]) {
+    let mut record = false;
+    let mut log_count: Option<usize> = None;
+    let mut postcode_arg: Option<&str> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--record" => {
+                record = true;
+                i += 1;
+            }
+            "--log" => {
+                log_count = Some(
+                    rest.get(i + 1)
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(10),
+                );
+                i += if rest
+                    .get(i + 1)
+                    .map(|s| s.parse::<usize>().is_ok())
+                    .unwrap_or(false)
+                {
+                    2
+                } else {
+                    1
+                };
+            }
+            s => {
+                if postcode_arg.is_none() {
+                    postcode_arg = Some(s);
+                }
+                i += 1;
+            }
+        }
+    }
+    let log_path = suggestion_log_path();
+    if let Some(count) = log_count {
+        let log = load_suggestion_log();
+        println!("Suggestion log {log_path} (append-only; viewing records nothing).");
+        if log.entries.is_empty() {
+            println!("No suggestions recorded yet. Run buildingmanager --suggestions to preview, --suggestions --record to record what is shown.");
+        }
+        let now = now_epoch_hours();
+        for entry in log.recent(count) {
+            println!(
+                "{} [{}] {} — evidence: {}{}",
+                fmt_epoch_hours(entry.shown_epoch_hours),
+                entry.id,
+                entry.title,
+                entry.evidence,
+                if entry.is_expired(now) {
+                    " (expired)"
+                } else {
+                    ""
+                }
+            );
+        }
+        if log.skipped_lines > 0 {
+            println!(
+                "Note: {} corrupt log line(s) skipped — the log never blocks the profile; delete the file to reset anti-nag.",
+                log.skipped_lines
+            );
+        }
+        println!("{SUGGESTION_BOUNDARY}");
+        return;
+    }
+    let (profile, is_saved) = load_profile(postcode_arg);
+    println!(
+        "BuildingManager suggestions for {} ({}, advisory only)",
+        profile.postcode,
+        if is_saved {
+            "your saved house"
+        } else {
+            "example house — run the wizard to set up yours"
+        }
+    );
+    println!(
+        "Deterministic rules over the advisory, alerts, learning, tariff and rooms evidence — no LLM or network decides these, and {SUGGESTION_BOUNDARY}"
+    );
+    let forecast = match fetch_forecast(&profile.postcode) {
+        Ok((forecast, (lat, lon))) => {
+            println!("Weather location {lat:.3}, {lon:.3} (coordinates only sent to Open-Meteo).");
+            forecast
+        }
+        Err(e) => {
+            println!("Live forecast unavailable: {e}.");
+            println!("Checking against synthetic weather instead — this is not a real forecast.\n");
+            synthetic_forecast()
+        }
+    };
+    println!("Forecast source: {}", forecast.source);
+    let log = load_suggestion_log();
+    if log.skipped_lines > 0 {
+        println!(
+            "Note: {} corrupt suggestion-log line(s) skipped in {log_path} — never fatal.",
+            log.skipped_lines
+        );
+    }
+    let learned = load_learned();
+    let (suggestions, entries, notes) =
+        evaluate_suggestions_for(&profile, &forecast, learned.as_ref(), &log);
+    for note in &notes {
+        println!("Note: {note}");
+    }
+    if suggestions.is_empty() {
+        println!("No suggestions from the current evidence. Nothing recorded.");
+        return;
+    }
+    for s in &suggestions {
+        println!(
+            "[{}] {} — {}",
+            suggestion_delivery_label(s.delivery),
+            s.title,
+            s.body
+        );
+        println!(
+            "  Evidence: {}. Uncertainty: {}. Valid until {}.",
+            s.evidence,
+            s.uncertainty_label,
+            fmt_epoch_hours(s.expires_epoch_hours)
+        );
+    }
+    if record {
+        match record_suggestion_entries_to(&log_path, &entries) {
+            Ok(0) => println!(
+                "Record mode: no new suggestions to record (held or already suggested) — log unchanged."
+            ),
+            Ok(n) => println!(
+                "Recorded {n} shown suggestion(s) in {log_path} (append-only) so they do not nag; held/already-suggested ones were not recorded. View with buildingmanager --suggestions --log."
+            ),
+            Err(e) => println!(
+                "Could not record suggestions: {e}. They were shown above but anti-nag state was not updated, so they may repeat."
+            ),
+        }
+    } else {
+        println!(
+            "Preview only — nothing recorded and anti-nag state untouched. Run buildingmanager --suggestions --record to append shown suggestions to {log_path}."
+        );
+    }
+}
+
+/// Dashboard suggestions card: same decisions as `--suggestions`,
+/// preview only — viewing never records or consumes anti-nag state.
+fn suggestions_card_html(
+    profile: &HouseProfile,
+    forecast: &Forecast,
+    learned: Option<&LearnedModel>,
+) -> String {
+    suggestions_card_html_with_log(profile, forecast, learned, &load_suggestion_log())
+}
+
+fn suggestions_card_html_with_log(
+    profile: &HouseProfile,
+    forecast: &Forecast,
+    learned: Option<&LearnedModel>,
+    log: &SuggestionLog,
+) -> String {
+    let (suggestions, _entries, notes) = evaluate_suggestions_for(profile, forecast, learned, log);
+    let items: String = if suggestions.is_empty() {
+        "<li>No suggestions from the current evidence.</li>".to_string()
+    } else {
+        suggestions
+            .iter()
+            .map(|s| {
+                format!(
+                    "<li><strong>[{}] {}</strong> — {}<br><small>Evidence: {}. Uncertainty: {}. Valid until {}.</small></li>",
+                    suggestion_delivery_label(s.delivery),
+                    esc(&s.title),
+                    esc(&s.body),
+                    esc(&s.evidence),
+                    esc(&s.uncertainty_label),
+                    esc(&fmt_epoch_hours(s.expires_epoch_hours))
+                )
+            })
+            .collect()
+    };
+    let notes_html: String = notes
+        .iter()
+        .map(|n| format!("<li>Note: {}</li>", esc(n)))
+        .collect();
+    let now = now_epoch_hours();
+    let recent: String = log
+        .recent(3)
+        .iter()
+        .map(|e| {
+            format!(
+                "<li>{} [{}] {}{}</li>",
+                esc(&fmt_epoch_hours(e.shown_epoch_hours)),
+                esc(&e.id),
+                esc(&e.title),
+                if e.is_expired(now) { " (expired)" } else { "" }
+            )
+        })
+        .collect();
+    let recent_html = if recent.is_empty() {
+        "<p><small>No suggestions recorded yet.</small></p>".to_string()
+    } else {
+        format!("<p><small>Recently recorded:</small></p><ul>{recent}</ul>")
+    };
+    format!(
+        "<div class=card><h2>Suggestions — bounded, logged, suggestion only</h2><p>Deterministic rules over the advisory, alerts, learning, tariff and rooms evidence. No LLM or network decides these; a future LLM may only rephrase them. {}</p><ul>{items}{notes_html}</ul>{recent_html}<p><small>Preview only: viewing this page never records a suggestion or consumes anti-nag state. <code>buildingmanager --suggestions</code> previews in the terminal, <code>--suggestions --record</code> appends shown suggestions to the log, <code>--suggestions --log</code> views it.</small></p></div>",
+        esc(SUGGESTION_BOUNDARY)
     )
 }
 
@@ -1872,14 +2238,15 @@ fn page_with_notice(notice: Option<&str>) -> String {
             ),
         ),
     };
+    let learned = load_learned();
     let rooms = rooms_card_html(
         &profile,
         &forecast,
         &weather_note,
-        load_learned().as_ref(),
+        learned.as_ref(),
         true,
         is_saved,
-    );
+    ) + &suggestions_card_html(&profile, &forecast, learned.as_ref());
     let notice_html = notice
         .map(|n| {
             format!(
@@ -2143,6 +2510,7 @@ fn outlook_card_html(
         esc(&outlook.tariff_description),
         esc(&outlook.uncertainty_label),
     ) + &alerts_card_html(profile, forecast, learned, &load_observed(None))
+        + &suggestions_card_html(profile, forecast, learned)
         + &rooms_card_html(profile, forecast, weather_note, learned, false, true)
 }
 
@@ -3092,5 +3460,111 @@ mod rooms_tests {
         ] {
             assert!(apply_room_form(&profile, &bad).is_err(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod suggestions_tests {
+    use super::*;
+
+    #[test]
+    fn suggestions_preview_records_nothing_record_appends_and_anti_nag() {
+        // Slice 12 desktop surface: card/CLI evaluation on synthetic
+        // weather (labelled synthetic), preview never creates the
+        // log, explicit record appends, re-evaluation is anti-nag
+        // suppressed, corrupt log tolerated.
+        let dir = std::env::temp_dir().join(format!("bm-suggestions-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("buildingmanager-suggestion-log.txt");
+        let log_path = log_path.to_str().unwrap();
+        let profile = example_profile();
+        let forecast = synthetic_forecast();
+        assert!(forecast.source.contains("synthetic"), "{}", forecast.source);
+
+        // Preview: suggestions from prior-only/no-series evidence,
+        // boundary stated, and no log file created by looking.
+        let empty = load_suggestion_log_from(log_path);
+        assert_eq!(empty, SuggestionLog::default());
+        let (suggestions, entries, _notes) =
+            evaluate_suggestions_for(&profile, &forecast, None, &empty);
+        assert!(!suggestions.is_empty(), "prior-only house earns gaps");
+        assert!(suggestions.len() <= MAX_SUGGESTIONS);
+        for s in &suggestions {
+            assert!(
+                s.full_text().contains(SUGGESTION_BOUNDARY),
+                "{}",
+                s.full_text()
+            );
+            if let Some(c) = s.suggested_setpoint_c {
+                assert!((MIN_SETPOINT_C..=MAX_SETPOINT_C).contains(&c));
+            }
+        }
+        let card = suggestions_card_html_with_log(&profile, &forecast, None, &empty);
+        assert!(
+            card.contains("Suggestions — bounded, logged, suggestion only"),
+            "{card}"
+        );
+        assert!(card.contains("Preview only"), "{card}");
+        assert!(card.contains("--suggestions --record"), "{card}");
+        assert!(
+            !std::path::Path::new(log_path).exists(),
+            "preview/card must not create the log"
+        );
+
+        // Explicit record appends exactly the ShowNow entries.
+        let recorded = record_suggestion_entries_to(log_path, &entries).unwrap();
+        assert_eq!(recorded, entries.len());
+        let log = load_suggestion_log_from(log_path);
+        // Log timestamps are stored to 3dp epoch hours, so compare
+        // identity/wording exactly and times approximately.
+        assert_eq!(log.entries.len(), entries.len());
+        for (loaded, written) in log.entries.iter().zip(&entries) {
+            assert_eq!(loaded.id, written.id);
+            assert_eq!(loaded.title, written.title);
+            assert_eq!(loaded.evidence, written.evidence);
+            assert!((loaded.shown_epoch_hours - written.shown_epoch_hours).abs() < 0.001);
+        }
+        assert_eq!(log.skipped_lines, 0);
+        let text = std::fs::read_to_string(log_path).unwrap();
+        assert!(
+            text.starts_with("# BuildingManager suggestion log"),
+            "{text}"
+        );
+
+        // Re-evaluating against the recorded log: the same ids are
+        // already-suggested (or held), and nothing new is recordable
+        // for them.
+        let (again, entries_again, _notes) =
+            evaluate_suggestions_for(&profile, &forecast, None, &log);
+        for s in &again {
+            if entries.iter().any(|e| e.id == s.id) {
+                assert_eq!(s.delivery, SuggestionDelivery::AlreadySuggested, "{}", s.id);
+            }
+        }
+        assert!(
+            entries_again
+                .iter()
+                .all(|e| !entries.iter().any(|old| old.id == e.id)),
+            "recorded ids must not be recordable again inside the repeat interval"
+        );
+        // Recording nothing appends nothing (file unchanged).
+        let before = std::fs::read_to_string(log_path).unwrap();
+        assert_eq!(record_suggestion_entries_to(log_path, &[]).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(log_path).unwrap(), before);
+
+        // Corrupt log: counted, tolerated, profile still evaluates.
+        std::fs::write(log_path, "not a log line\nanother\tbad\n").unwrap();
+        let corrupt = load_suggestion_log_from(log_path);
+        assert!(corrupt.entries.is_empty());
+        assert_eq!(corrupt.skipped_lines, 2);
+        let (suggestions, _entries, _notes) =
+            evaluate_suggestions_for(&profile, &forecast, None, &corrupt);
+        assert!(!suggestions.is_empty());
+        // Missing log file is simply empty.
+        assert_eq!(
+            load_suggestion_log_from(dir.join("nope.txt").to_str().unwrap()),
+            SuggestionLog::default()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

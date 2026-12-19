@@ -36,6 +36,20 @@ crates/bm-core/      pure Rust, zero dependencies
                      shares, gains, setpoints and coupling all
                      user-editable, persisted in settings,
                      slices 9b/10), whole-house stays the default
+  suggestions        supervisor suggestions (slice 12): deterministic
+                     bounded rule engine over advisory/alerts/
+                     learning/tariff/rooms evidence — heat-start
+                     timing, cold-room/frost prompt, cheap tariff
+                     window, learning/room-series data gaps, fitted
+                     equivalent-gain correction worth typing in;
+                     each with evidence, uncertainty, validity
+                     window, setpoints clamped 12–22 °C, explicit
+                     "suggestion only — nothing is switched";
+                     quiet-hours aware (frost/heat-start break
+                     through), anti-nag repeat intervals against an
+                     append-only log, max 5 at once; no LLM, model
+                     call, network or control path — a future LLM
+                     may only rephrase what the engine decided
   roomseries         per-room temperature series + gated fit
                      (slice 11): documented CSV/JSON export
                      (timestamp_utc,room,temp_c[,t_out_c,heating_w];
@@ -106,6 +120,13 @@ crates/bm-desktop/   Windows/Mac/Linux binary
                      next to the settings
   --sample-rooms-temp synthetic per-room export, known truth
                      (Kitchen +300 W, Bedroom 1 −150 W vs assumed)
+  --suggestions      bounded supervisor suggestions (slice 12):
+                     preview records nothing; --record appends
+                     shown suggestions to the append-only
+                     buildingmanager-suggestion-log.txt next to
+                     settings (anti-nag); --log [n] views recent
+                     entries; dashboard suggestions card previews
+                     only, viewing never consumes anti-nag state
   --sample-csv       synthetic known-truth meter data (no account needed)
   --sample-room-csv  matching synthetic room-temperature log
   local web UI       serves the wizard + dashboard on the home LAN;
@@ -492,10 +513,67 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
       dashboard card showing the measured section from a file next to
       the settings, `--rooms` unchanged. Advisory only; nothing is
       switched, no vendor/control code.
+- [x] **Slice 12 (19 Dec 2026):** supervisor suggestions, bounded and
+      logged — the "Later" LLM-supervisor item, implemented honestly
+      without any external LLM/vendor/account/credential: no model
+      call, no network, no control path, no settings mutation. Pure
+      deterministic rule engine in `bm-core` over the evidence earlier
+      slices produce (advisory outlook, firing alert kinds, learning
+      status, tariff bands, assumed room split, slice-11 per-room
+      fit): heat-start timing (earlier for comfort / later for saving,
+      ≥30 min from the timer, suppressed when a cold/dog/frost alert
+      already says it, stale checkpoints skipped), cold-room/frost
+      prompt (coldest room only, assumed-split evidence, never a
+      heating-failure diagnosis), cheap tariff window (only a real
+      spread: ≥3p/kWh and cheapest ≤70% of dearest), learning-data
+      gaps (prior-only → import meter data; preliminary → earn
+      "fitted"), room-series gaps (missing, or too thin with the
+      slice-11 gate reason), and fitted equivalent-gain corrections
+      worth typing in (material ≥75 W, interval excludes zero, typed
+      total inside 0–2000 W; at the ±500 W bound the suggestion is to
+      check assumptions instead; never applied). Every suggestion
+      carries evidence, the uncertainty label, a validity window
+      (48 h weather-driven, 7–14 days tariff/data), any setpoint
+      clamped to the controller's 12–22 °C bounds, and the verbatim
+      boundary "Suggestion only — nothing is switched, and no setting
+      has been changed." Bounded set: at most 5, priority order.
+      Anti-nag follows slice 7a: quiet hours hold non-urgent
+      suggestions without recording them (frost-risk room and
+      time-critical heat-start break through — holding heat-start
+      until morning would make it stale), per-kind repeat intervals
+      (20 h–14 days) against an append-only log
+      (`buildingmanager-suggestion-log.txt` next to settings;
+      id/kind/shown/expires/title/evidence per line, corrupt lines
+      counted and skipped, never blocking the profile). Surfaced as
+      `--suggestions` (preview, records nothing), `--suggestions
+      --record` (appends shown suggestions only), `--suggestions
+      --log [n]` (recent entries, expired marked), and a dashboard
+      suggestions card (home + estimate outlook, preview only).
+      Backward compatible: no settings change, old settings load
+      unchanged, whole-house model remains default for advice/alerts.
+      57 core + 9 desktop tests (5 new core: each rule firing/not
+      firing incl. alert suppression, stale checkpoint, thin tariff
+      spread, bounds clamp, quiet-hours hold vs frost breakthrough,
+      gain gates, anti-nag/log round-trip/corrupt/cap, builder +
+      legacy settings; 1 new desktop: preview/card create no log,
+      record appends, re-evaluate anti-nag suppressed, corrupt log
+      tolerated). Verified live locally: example house on the live
+      Open-Meteo forecast (heat-start 14:45, meter/room-series gaps;
+      preview created no log, --record appended 3, --log viewed,
+      re-run all already-suggested), synthetic fitted path
+      (sample-csv/room/import + sample-rooms-temp next to settings:
+      Kitchen +335 W correction → "type 460 W", Bedroom 1 below-0 W
+      typed total correctly suppressed, fitted ±10% label), corrupt
+      log noted not fatal, dashboard card on --serve showing the
+      same suggestions with the log byte-unchanged. Advisory only;
+      nothing is switched, no vendor/control/LLM code. A future LLM
+      may only rephrase suggestions this engine has decided and
+      bounded — that rephrasing layer needs Jeff/a vendor and is not
+      started.
 - [ ] Later: per-room fitting beyond equivalent gains (radiator/UA
       shares, coupling — needs richer series and identifiability
-      care), LLM supervisor suggestions (bounded, logged), other
-      countries.
+      care), LLM rephrasing of slice-12 suggestions (needs Jeff/a
+      vendor; rules/bounds/log already in place), other countries.
 
 ## Safety & honesty rules (non-negotiable)
 

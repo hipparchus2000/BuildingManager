@@ -166,11 +166,31 @@ known-truth export (Kitchen +300 W, Bedroom 1 −150 W vs assumed;
 `scenarios/rooms_temp_example.csv` is a committed 2-day example.
 The whole-house model remains the default for advice and alerts.
 Advisory only; nothing is switched.
+Slice 12 (19 Dec 2026): supervisor suggestions, bounded and logged —
+the LLM-supervisor item without any LLM: no model call, network,
+account or control path. A deterministic rule engine in `bm-core`
+decides, from the advisory/alerts/learning/tariff/rooms evidence,
+a bounded set (at most 5) of plain-English suggestions — heat-start
+timing, cold-room/frost prompt, cheap tariff window, learning and
+room-series data gaps, fitted equivalent-gain corrections worth
+typing in — each with its evidence, the uncertainty label, a
+validity window, setpoints clamped to 12–22 °C, and the boundary
+"Suggestion only — nothing is switched, and no setting has been
+changed." Quiet hours hold non-urgent suggestions (frost and
+heat-start break through); per-kind anti-nag repeat intervals run
+against an append-only log. Try
+`cargo run -p bm-desktop -- --suggestions` (preview, records
+nothing), `--suggestions --record` (append shown suggestions to
+`buildingmanager-suggestion-log.txt` next to the settings) and
+`--suggestions --log` (view recent entries); the dashboard has a
+suggestions card, preview only. A future LLM may only rephrase
+suggestions this engine has already decided and bounded. Advisory
+only; nothing is switched.
 
 ## Contents
 - `PLAN.md` — product plan and roadmap
-- `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal + multi-room models, UA/C fit, meter-CSV learning loop, safety controller, weather, advisory, alerts, observed-series ingestion, per-room series + gated fit
-- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA (incl. rooms card with editable assumed shares/gains/setpoints/coupling, slices 9b/10), `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts [--observed <file>]`, `--check-observed`, `--sample-observed`, `--rooms`, `--sample-rooms`, `--check-rooms`, `--sample-rooms-temp`, `--demo`
+- `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal + multi-room models, UA/C fit, meter-CSV learning loop, safety controller, weather, advisory, alerts, observed-series ingestion, per-room series + gated fit, bounded supervisor suggestions + append-only log
+- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA (incl. rooms card with editable assumed shares/gains/setpoints/coupling, slices 9b/10), `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts [--observed <file>]`, `--check-observed`, `--sample-observed`, `--rooms`, `--sample-rooms`, `--check-rooms`, `--sample-rooms-temp`, `--suggestions [--record|--log]`, `--demo`
 - `apps/mobile/` — iOS + Android plan (PWA now; Tauri config scaffold for slice 7b, unverified on device)
 - `scenarios/` — example presence/heating scenarios (JSON), `observed_example.csv` (slice-8a observed-export example) `multi_room_example.json` (slice-9a assumed room split) and `rooms_temp_example.csv` (slice-11 synthetic per-room export)
 
