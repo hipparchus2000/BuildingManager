@@ -433,6 +433,15 @@ pub struct HouseProfile {
     /// Notification decision settings (slice 7a): thresholds, quiet
     /// hours, anti-nag repeat interval. Delivery (push) is slice 7b.
     pub alerts: AlertSettings,
+    /// Assumed room split of the whole-house model (slices 9a/9b):
+    /// each room's share of heat loss/thermal mass and of radiator
+    /// output. Assumed, never measured or fitted — whole-house meter
+    /// data alone cannot identify room parameters — so the dashboard
+    /// shows and lets the user edit the shares, and every room figure
+    /// carries the whole-house uncertainty. The whole-house model
+    /// remains the default for advice and alerts. Defaults to the
+    /// sample house (front room, kitchen, two bedrooms).
+    pub rooms: Vec<RoomShare>,
 }
 
 impl HouseProfile {
@@ -565,6 +574,7 @@ impl HouseProfile {
              alert_dog_home_threshold_c={:.1}\nalert_frost_threshold_c={:.1}\n\
              alert_quiet_start_hour={:.2}\nalert_quiet_end_hour={:.2}\n\
              alert_repeat_after_hours={:.1}\nalert_hysteresis_c={:.1}\n\
+             room_shares={}\n\
              prior_ua_w_per_k={:.0}\nprior_tau_hours={:.1}\n",
             self.postcode,
             self.house_type_key(),
@@ -594,6 +604,7 @@ impl HouseProfile {
             self.alerts.quiet_end_hour,
             self.alerts.repeat_after_hours,
             self.alerts.hysteresis_c,
+            room_shares_to_settings(&self.rooms),
             self.prior_ua_w_per_k(),
             self.prior_tau_hours(),
         )
@@ -710,6 +721,12 @@ impl HouseProfile {
             hysteresis_c: num("alert_hysteresis_c", alert_defaults.hysteresis_c),
         }
         .sanitised();
+        // Slice-9b assumed room split. Absent in every older settings
+        // file: the sample-house split applies. A corrupt line falls
+        // back to the sample split, never blocks loading the profile.
+        let rooms = get("room_shares")
+            .and_then(|line| room_shares_from_settings(&line))
+            .unwrap_or_else(sample_room_shares);
         Some(HouseProfile {
             postcode,
             house_type: match get("house_type").as_deref() {
@@ -744,6 +761,7 @@ impl HouseProfile {
             pet_home_alone: flag("pet_home_alone", false),
             tariff,
             alerts,
+            rooms,
         })
     }
 }
@@ -932,7 +950,7 @@ pub fn fit_ua_c(
 
 // ------------------------------------------------------------- multi-room
 //
-// Slice 9a: the multi-room model, ported in idea (not code) from the
+// Slices 9a/9b: the multi-room model, ported in idea (not code) from the
 // retired Python prototype (`gas_model_multiroom.py`, removed 17 Dec
 // 2026, in git history). The whole-house single-zone model above stays
 // the default everywhere — advisory, alerts and the learning loop are
@@ -1091,37 +1109,36 @@ impl MultiRoomModel {
     /// shares/couplings, as a split of whatever whole-house model is
     /// passed in. Assumed, not measured; labelled as such wherever shown.
     pub fn sample_house(whole: &ThermalModel) -> MultiRoomModel {
-        let share = |name: &str, house: f64, heating: f64, gain: f64, setpoint: f64| RoomShare {
-            name: name.to_string(),
-            house_share: house,
-            heating_share: heating,
-            internal_gain_w: gain,
-            setpoint_c: Some(setpoint),
+        MultiRoomModel::split_whole_house(whole, &sample_room_shares(), sample_room_couplings())
+            .expect("sample house shares sum to 1")
+    }
+
+    /// Build the multi-room model from a (possibly user-edited) assumed
+    /// room split of the whole-house model (slice 9b). Internal-wall
+    /// coupling is not editable yet: the sample house's assumed
+    /// couplings are used for a four-room split (by position — front
+    /// room to kitchen strongest), and a simple 40 W/K chain between
+    /// neighbouring rooms for any other room count. Either way the
+    /// coupling is an assumption, labelled as such wherever shown;
+    /// room shares are validated and must sum to 1 (see
+    /// `normalise_room_shares` for the editing path).
+    pub fn from_room_shares(
+        whole: &ThermalModel,
+        shares: &[RoomShare],
+    ) -> Result<MultiRoomModel, String> {
+        validate_room_shares(shares)?;
+        let couplings = if shares.len() == 4 {
+            sample_room_couplings()
+        } else {
+            (0..shares.len().saturating_sub(1))
+                .map(|i| RoomCoupling {
+                    a: i,
+                    b: i + 1,
+                    conductance_w_per_k: 40.0,
+                })
+                .collect()
         };
-        // Indices: 0 front, 1 kitchen, 2 bedroom 1, 3 bedroom 2.
-        let coupling = |a: usize, b: usize, g: f64| RoomCoupling {
-            a,
-            b,
-            conductance_w_per_k: g,
-        };
-        MultiRoomModel::split_whole_house(
-            whole,
-            &[
-                share("Front room", 0.34, 0.38, 60.0, 20.5),
-                share("Kitchen", 0.22, 0.18, 120.0, 20.0),
-                share("Bedroom 1", 0.22, 0.22, 20.0, 18.0),
-                share("Bedroom 2", 0.22, 0.22, 20.0, 18.0),
-            ],
-            vec![
-                coupling(0, 1, 80.0),
-                coupling(0, 2, 40.0),
-                coupling(0, 3, 40.0),
-                coupling(1, 2, 20.0),
-                coupling(1, 3, 20.0),
-                coupling(2, 3, 30.0),
-            ],
-        )
-        .expect("sample house shares sum to 1")
+        MultiRoomModel::split_whole_house(whole, shares, couplings)
     }
 
     /// Same rooms with every external UA scaled — the uncertainty lens:
@@ -1409,6 +1426,173 @@ impl MultiRoomModel {
             })
             .collect()
     }
+}
+
+/// The sample house's assumed room split (slice 9a): front room
+/// (thermostat), kitchen and two bedrooms — the retired prototype's
+/// room set and assumed shares. This is the default until the user
+/// edits the shares on the dashboard (slice 9b); assumed, not
+/// measured, and labelled as such wherever shown.
+pub fn sample_room_shares() -> Vec<RoomShare> {
+    let share = |name: &str, house: f64, heating: f64, gain: f64, setpoint: f64| RoomShare {
+        name: name.to_string(),
+        house_share: house,
+        heating_share: heating,
+        internal_gain_w: gain,
+        setpoint_c: Some(setpoint),
+    };
+    vec![
+        share("Front room", 0.34, 0.38, 60.0, 20.5),
+        share("Kitchen", 0.22, 0.18, 120.0, 20.0),
+        share("Bedroom 1", 0.22, 0.22, 20.0, 18.0),
+        share("Bedroom 2", 0.22, 0.22, 20.0, 18.0),
+    ]
+}
+
+/// The sample house's assumed internal-wall couplings, W/K.
+/// Indices: 0 front, 1 kitchen, 2 bedroom 1, 3 bedroom 2.
+pub fn sample_room_couplings() -> Vec<RoomCoupling> {
+    let coupling = |a: usize, b: usize, g: f64| RoomCoupling {
+        a,
+        b,
+        conductance_w_per_k: g,
+    };
+    vec![
+        coupling(0, 1, 80.0),
+        coupling(0, 2, 40.0),
+        coupling(0, 3, 40.0),
+        coupling(1, 2, 20.0),
+        coupling(1, 3, 20.0),
+        coupling(2, 3, 30.0),
+    ]
+}
+
+/// Check an assumed room split is usable, in plain English. House
+/// shares must be positive (a room with no share would have no
+/// thermal mass) and sum to 1; radiator shares may be zero (radiator
+/// off / no radiator) but at least one room must receive heat.
+pub fn validate_room_shares(shares: &[RoomShare]) -> Result<(), String> {
+    if shares.is_empty() || shares.len() > 12 {
+        return Err("room split needs between 1 and 12 rooms".to_string());
+    }
+    for (i, room) in shares.iter().enumerate() {
+        if room.name.trim().is_empty() {
+            return Err(format!("room {} has no name", i + 1));
+        }
+        if shares[..i].iter().any(|r| r.name == room.name) {
+            return Err(format!("duplicate room name '{}'", room.name));
+        }
+        if !room.house_share.is_finite() || room.house_share <= 0.0 {
+            return Err(format!(
+                "room '{}' needs a positive share of the house",
+                room.name
+            ));
+        }
+        if !room.heating_share.is_finite() || room.heating_share < 0.0 {
+            return Err(format!(
+                "room '{}' has an invalid radiator share",
+                room.name
+            ));
+        }
+        if !room.internal_gain_w.is_finite() || !(0.0..=2000.0).contains(&room.internal_gain_w) {
+            return Err(format!(
+                "room '{}' has implausible internal gains",
+                room.name
+            ));
+        }
+        if let Some(sp) = room.setpoint_c {
+            if !sp.is_finite() || !(5.0..=30.0).contains(&sp) {
+                return Err(format!("room '{}' has an implausible setpoint", room.name));
+            }
+        }
+    }
+    let house_total: f64 = shares.iter().map(|r| r.house_share).sum();
+    if (house_total - 1.0).abs() > 1e-6 {
+        return Err(format!(
+            "room house shares must sum to 1 (got {house_total:.4})"
+        ));
+    }
+    if shares.iter().map(|r| r.heating_share).sum::<f64>() <= 0.0 {
+        return Err("at least one room needs a radiator share above zero".to_string());
+    }
+    Ok(())
+}
+
+/// The editing path (slice 9b dashboard form): percentages a person
+/// typed rarely sum to exactly 100, so rescale house and radiator
+/// shares proportionally to sum to 1 — the relative sizes the user
+/// asked for are kept, and the dashboard shows the rescaled values.
+/// Refuses nonsense (non-positive house share, no radiator anywhere)
+/// rather than silently inventing a split.
+pub fn normalise_room_shares(shares: &[RoomShare]) -> Result<Vec<RoomShare>, String> {
+    let house_total: f64 = shares.iter().map(|r| r.house_share).sum();
+    let heating_total: f64 = shares.iter().map(|r| r.heating_share).sum();
+    if !house_total.is_finite() || house_total <= 0.0 {
+        return Err("room house shares must add up to more than zero".to_string());
+    }
+    if !heating_total.is_finite() || heating_total <= 0.0 {
+        return Err("at least one room needs a radiator share above zero".to_string());
+    }
+    let normalised: Vec<RoomShare> = shares
+        .iter()
+        .map(|r| RoomShare {
+            house_share: r.house_share / house_total,
+            heating_share: r.heating_share / heating_total,
+            ..r.clone()
+        })
+        .collect();
+    validate_room_shares(&normalised)?;
+    Ok(normalised)
+}
+
+/// Settings-file encoding of the assumed room split (slice 9b), one
+/// line: `Name|house_share|heating_share|gain_w|setpoint_c` per room,
+/// rooms separated by `;`, empty setpoint = none. Names are sanitised
+/// of the separators so the line always parses back.
+pub fn room_shares_to_settings(shares: &[RoomShare]) -> String {
+    shares
+        .iter()
+        .map(|r| {
+            format!(
+                "{}|{:.4}|{:.4}|{:.0}|{}",
+                r.name.replace(['|', ';', '=', '\n'], " "),
+                r.house_share,
+                r.heating_share,
+                r.internal_gain_w,
+                r.setpoint_c
+                    .map(|sp| format!("{sp:.1}"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Parse the settings line back. `None` on anything unusable — the
+/// caller falls back to the sample split, so a corrupt or hand-edited
+/// line never blocks loading the profile (same rule as tariff bands).
+/// Shares are renormalised, so rounding in the file cannot break the
+/// sum-to-1 requirement.
+pub fn room_shares_from_settings(line: &str) -> Option<Vec<RoomShare>> {
+    let mut shares = Vec::new();
+    for part in line.split(';') {
+        let fields: Vec<&str> = part.split('|').collect();
+        if fields.len() != 5 {
+            return None;
+        }
+        shares.push(RoomShare {
+            name: fields[0].trim().to_string(),
+            house_share: fields[1].trim().parse().ok()?,
+            heating_share: fields[2].trim().parse().ok()?,
+            internal_gain_w: fields[3].trim().parse().ok()?,
+            setpoint_c: if fields[4].trim().is_empty() {
+                None
+            } else {
+                Some(fields[4].trim().parse().ok()?)
+            },
+        });
+    }
+    normalise_room_shares(&shares).ok()
 }
 
 /// The sample multi-room scenario as JSON (slice 9a): the assumed room
@@ -5529,6 +5713,7 @@ mod tests {
             pet_home_alone: true,
             tariff: Tariff::flat(6.5, 30.0, "test tariff"),
             alerts: AlertSettings::default(),
+            rooms: sample_room_shares(),
         }
     }
 
@@ -7120,5 +7305,130 @@ mod tests {
         ))
         .expect("committed multi-room example exists");
         assert!(committed.contains("Front room") && committed.contains("assumed"));
+    }
+
+    // ------------------------------------------ slice 9b room shares
+
+    #[test]
+    fn room_shares_settings_roundtrip_legacy_and_corrupt() {
+        // Customised split survives the settings file (names, shares,
+        // gains, setpoints), renormalised to sum to 1.
+        let mut p = stone_house();
+        p.rooms = normalise_room_shares(&[
+            RoomShare {
+                name: "Front room".to_string(),
+                house_share: 50.0,
+                heating_share: 60.0,
+                internal_gain_w: 80.0,
+                setpoint_c: Some(21.0),
+            },
+            RoomShare {
+                name: "Kitchen".to_string(),
+                house_share: 30.0,
+                heating_share: 25.0,
+                internal_gain_w: 150.0,
+                setpoint_c: Some(20.0),
+            },
+            RoomShare {
+                name: "Bedroom".to_string(),
+                house_share: 20.0,
+                heating_share: 15.0,
+                internal_gain_w: 10.0,
+                setpoint_c: None,
+            },
+        ])
+        .unwrap();
+        let text = p.to_settings();
+        assert!(
+            text.contains("room_shares=Front room|0.5000|0.6000|80|21.0"),
+            "{text}"
+        );
+        let back = HouseProfile::from_settings(&text).expect("roundtrip");
+        assert_eq!(back.rooms.len(), 3);
+        assert_eq!(back.rooms[0].name, "Front room");
+        assert!((back.rooms[0].house_share - 0.5).abs() < 1e-9);
+        assert!((back.rooms[1].heating_share - 0.25).abs() < 1e-9);
+        assert_eq!(back.rooms[2].setpoint_c, None);
+        let total: f64 = back.rooms.iter().map(|r| r.house_share).sum();
+        assert!((total - 1.0).abs() < 1e-9, "house shares sum {total}");
+        // Pre-9b settings (no room_shares line) load with sample split.
+        let legacy = "postcode=SY23 1AA\nbedrooms=3\ncomfort_c=20.5\n";
+        let loaded = HouseProfile::from_settings(legacy).expect("legacy loads");
+        assert_eq!(loaded.rooms, sample_room_shares());
+        // Corrupt room_shares falls back to the sample split; the rest
+        // of the profile still loads (same rule as tariff bands).
+        for corrupt_line in [
+            "room_shares=nonsense",
+            "room_shares=Front room|0|0.5|60|20.5;Kitchen|0.5|0.5|60|20.0",
+            "room_shares=Front room|0.5|0|60|20.5;Kitchen|0.5|0|60|20.0",
+            "room_shares=Front room|0.5|0.5|60|99.0;Kitchen|0.5|0.5|60|20.0",
+        ] {
+            let corrupt = format!("postcode=SY23 1AA\nbedrooms=3\n{corrupt_line}\n");
+            let loaded = HouseProfile::from_settings(&corrupt).expect("corrupt loads");
+            assert_eq!(loaded.rooms, sample_room_shares(), "{corrupt_line}");
+            assert_eq!(loaded.bedrooms, 3);
+        }
+    }
+
+    #[test]
+    fn room_shares_normalise_and_edited_split_preserves_totals() {
+        // Percentages that do not sum to 100 are rescaled keeping the
+        // relative sizes; nonsense is refused in plain English.
+        let edited = normalise_room_shares(&[
+            RoomShare {
+                name: "Big".to_string(),
+                house_share: 70.0,
+                heating_share: 10.0,
+                internal_gain_w: 0.0,
+                setpoint_c: None,
+            },
+            RoomShare {
+                name: "Small".to_string(),
+                house_share: 10.0,
+                heating_share: 30.0,
+                internal_gain_w: 0.0,
+                setpoint_c: None,
+            },
+        ])
+        .unwrap();
+        assert!((edited[0].house_share - 0.875).abs() < 1e-9);
+        assert!((edited[0].heating_share - 0.25).abs() < 1e-9);
+        let mut zero_house = edited.clone();
+        zero_house[0].house_share = 0.0;
+        assert!(normalise_room_shares(&zero_house).is_err());
+        let mut no_radiators = edited.clone();
+        for r in &mut no_radiators {
+            r.heating_share = 0.0;
+        }
+        assert!(normalise_room_shares(&no_radiators)
+            .unwrap_err()
+            .contains("radiator"));
+        // Edited split still preserves whole-house UA/C exactly, and
+        // the bigger house share carries proportionally more of both.
+        let whole = ThermalModel {
+            ua_w_per_k: 250.0,
+            c_j_per_k: 30.0e6,
+        };
+        let m = MultiRoomModel::from_room_shares(&whole, &edited).unwrap();
+        assert!((m.total_ua_w_per_k() - 250.0).abs() < 1e-9);
+        assert!((m.total_c_j_per_k() - 30.0e6).abs() < 1.0);
+        assert!((m.rooms[0].ua_w_per_k - 218.75).abs() < 1e-9);
+        // Four-room split uses the sample couplings; other counts get
+        // the assumed neighbour chain. Both validate and simulate.
+        let four = MultiRoomModel::from_room_shares(&whole, &sample_room_shares()).unwrap();
+        assert_eq!(four.couplings, sample_room_couplings());
+        assert_eq!(m.couplings.len(), 1);
+        assert!(m
+            .simulate(&[16.0, 16.0], &[5.0; 24], &[3000.0; 24], 1.0)
+            .is_ok());
+        // Unnormalised shares are refused by from_room_shares.
+        let raw = vec![RoomShare {
+            name: "Only".to_string(),
+            house_share: 50.0,
+            heating_share: 1.0,
+            internal_gain_w: 0.0,
+            setpoint_c: None,
+        }];
+        assert!(MultiRoomModel::from_room_shares(&whole, &raw).is_err());
     }
 }

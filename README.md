@@ -109,11 +109,27 @@ range, frost-risk flagging) and
 `cargo run -p bm-desktop -- --sample-rooms [file]` for the scenario
 JSON (committed example `scenarios/multi_room_example.json`).
 Advisory only; nothing is switched.
+Slice 9b (19 Dec 2026): rooms on the dashboard — the multi-room
+model is no longer CLI-only. The dashboard home page (and the
+estimate/import outlook) shows a rooms card: per-room min/max and
+end-of-week temperatures over the live 7-day forecast (labelled
+synthetic fallback offline), end range at ±whole-house uncertainty,
+frost-risk flagging, and the assumed house/radiator shares, internal
+gains and reporting setpoints on the card. Labelling is plain:
+room parameters are assumed splits of the whole-house model, not
+measured and not fitted per room; the whole-house model remains the
+default for advice and alerts. For a saved house the shares are
+editable on the card (percentages rescaled to add up to 100%) and
+persist in the settings file (`room_shares=…`); `--rooms` uses the
+saved split. Older settings files load with the sample-house split,
+and a corrupt `room_shares` line falls back to it without blocking
+the profile. Internal-wall coupling stays an assumed sample value
+(not editable yet). Advisory only; nothing is switched.
 
 ## Contents
 - `PLAN.md` — product plan and roadmap
 - `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal + multi-room models, UA/C fit, meter-CSV learning loop, safety controller, weather, advisory, alerts, observed-series ingestion
-- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA, `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts [--observed <file>]`, `--check-observed`, `--sample-observed`, `--rooms`, `--sample-rooms`, `--demo`
+- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA (incl. rooms card with editable assumed shares, slice 9b), `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts [--observed <file>]`, `--check-observed`, `--sample-observed`, `--rooms`, `--sample-rooms`, `--demo`
 - `apps/mobile/` — iOS + Android plan (PWA now; Tauri config scaffold for slice 7b, unverified on device)
 - `scenarios/` — example presence/heating scenarios (JSON), `observed_example.csv` (slice-8a observed-export example) and `multi_room_example.json` (slice-9a assumed room split)
 

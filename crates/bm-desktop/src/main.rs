@@ -44,10 +44,11 @@
 //!                              write a fresh synthetic observed export
 //!                              (.json for JSON) ending now
 //!   buildingmanager --demo     advisory demo on synthetic weather, no setup
-//!   buildingmanager --rooms    multi-room view (slice 9a): front room /
-//!                              kitchen / bedrooms as an assumed split of
-//!                              the whole-house model, synthetic week;
-//!                              advisory only, uncertainty shown
+//!   buildingmanager --rooms    multi-room view (slices 9a/9b): rooms as
+//!                              an assumed split of the whole-house model
+//!                              (shares editable on the dashboard, saved
+//!                              in settings), synthetic week; advisory
+//!                              only, uncertainty shown
 //!   buildingmanager --sample-rooms [file]
 //!                              write the sample multi-room scenario JSON
 //!
@@ -91,7 +92,7 @@ fn main() {
             bright_fetch_cli(&profile, days.clamp(1, 366));
         }
         Some("--help") | Some("-h") => {
-            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --tariff   tariff in use + dated UK price-cap defaults\n  buildingmanager --alerts [postcode] [--observed <file>]   house-cold/dog-home/frost alert check (records sent alerts, anti-nag); observed export adds the heating-failure check\n  buildingmanager --check-observed <file>   validate a read-only observed CSV/JSON export (timestamp_utc,indoor_c,heating_on,fuel_kwh) and preview the heating-failure check\n  buildingmanager --sample-observed [file]   write a fresh synthetic observed export ending now (.json for JSON)\n  buildingmanager --demo    advisory demo, synthetic weather\n  buildingmanager --rooms    multi-room view (assumed room split, synthetic week, advisory only)\n  buildingmanager --sample-rooms [file]   write sample multi-room scenario JSON");
+            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --tariff   tariff in use + dated UK price-cap defaults\n  buildingmanager --alerts [postcode] [--observed <file>]   house-cold/dog-home/frost alert check (records sent alerts, anti-nag); observed export adds the heating-failure check\n  buildingmanager --check-observed <file>   validate a read-only observed CSV/JSON export (timestamp_utc,indoor_c,heating_on,fuel_kwh) and preview the heating-failure check\n  buildingmanager --sample-observed [file]   write a fresh synthetic observed export ending now (.json for JSON)\n  buildingmanager --demo    advisory demo, synthetic weather\n  buildingmanager --rooms    multi-room view (assumed room split — edit shares on the dashboard — synthetic week, advisory only)\n  buildingmanager --sample-rooms [file]   write sample multi-room scenario JSON");
         }
         _ => wizard_cli(),
     }
@@ -282,6 +283,9 @@ fn wizard_cli() {
             enabled: alerts_enabled,
             ..AlertSettings::default()
         },
+        // Re-running setup must not silently wipe room shares edited
+        // on the dashboard (slice 9b); first run gets the sample split.
+        rooms: load_profile(None).0.rooms,
     };
     println!("\n— Check and start learning —");
     for line in profile.review_lines() {
@@ -379,6 +383,7 @@ fn example_profile() -> HouseProfile {
         pet_home_alone: true,
         tariff: Tariff::uk_default_for(Heating::GasBoiler),
         alerts: AlertSettings::default(),
+        rooms: sample_room_shares(),
     }
 }
 
@@ -815,10 +820,11 @@ fn sample_observed_cli(path: Option<&str>) {
     }
 }
 
-/// `--rooms` (slice 9a): multi-room view of the house — front room
-/// (thermostat), kitchen, two bedrooms as an *assumed* split of the
-/// whole-house model (fitted if a learned model exists, else the
-/// wizard prior), over a synthetic-weather week on the dumb timer.
+/// `--rooms` (slices 9a/9b): multi-room view of the house — the
+/// profile's assumed room split (sample house until shares are edited
+/// on the dashboard) of the whole-house model (fitted if a learned
+/// model exists, else the wizard prior), over a synthetic-weather
+/// week on the dumb timer.
 /// Advisory only; room setpoints are reporting references, nothing is
 /// switched, and per-room figures carry the whole-house uncertainty
 /// because no per-room data have been measured.
@@ -846,24 +852,36 @@ fn rooms_cli() {
     );
 }
 
-fn rooms_demo_text(
+/// One multi-room run over a forecast week, shared by `--rooms`
+/// (synthetic weather) and the dashboard rooms card (slice 9b, live
+/// forecast with labelled synthetic fallback). The room split is the
+/// profile's assumed shares (sample house until edited on the
+/// dashboard); the thermostat sits in the first room on the dumb
+/// timer, and the end-temperature range re-runs that thermostat at
+/// ±whole-house-uncertainty heat loss — a real thermostat throttles,
+/// so holding heat input fixed at the bounds would overstate the
+/// spread.
+struct RoomsRun {
+    summaries: Vec<RoomSummary>,
+    /// End temperatures at (1 + u) heat loss: the colder end.
+    end_cold_c: Vec<f64>,
+    /// End temperatures at (1 - u) heat loss: the warmer end.
+    end_warm_c: Vec<f64>,
+    heating_kwh: f64,
+}
+
+fn run_rooms(
     profile: &HouseProfile,
     whole: &ThermalModel,
     uncertainty_pct: f64,
-    uncertainty_label: &str,
-) -> String {
-    let mut model = MultiRoomModel::sample_house(whole);
-    model.rooms[0].setpoint_c = Some(profile.comfort_c);
-    let forecast = synthetic_forecast();
+    forecast: &Forecast,
+) -> Result<RoomsRun, String> {
+    let mut model = MultiRoomModel::from_room_shares(whole, &profile.rooms)?;
+    if let Some(first) = model.rooms.first_mut() {
+        first.setpoint_c = Some(profile.comfort_c);
+    }
     let outdoor: Vec<f64> = forecast.hourly.iter().map(|h| h.temp_c).collect();
     let initial = vec![profile.night_setback_c; model.rooms.len()];
-    // Heating input: thermostat in the front room on the dumb timer
-    // (comfort in timer windows, night setback otherwise), throttled
-    // like the advisory so an hour cannot overshoot the target; the
-    // total is then split between radiators by fixed assumed shares.
-    // The thermostat loop is re-run per uncertainty variant — a real
-    // thermostat throttles, so holding heat input fixed at the bounds
-    // would overstate the temperature spread.
     let run = |variant: &MultiRoomModel| -> Result<MultiRoomSimulation, String> {
         let mut heating_w = Vec::with_capacity(outdoor.len());
         let mut temps = initial.clone();
@@ -886,19 +904,31 @@ fn rooms_demo_text(
         }
         variant.simulate(&initial, &outdoor, &heating_w, 1.0)
     };
-    let sim = match run(&model) {
-        Ok(s) => s,
-        Err(e) => return format!("Multi-room simulation refused: {e}\n"),
-    };
+    let sim = run(&model)?;
     let u = (uncertainty_pct / 100.0).clamp(0.0, 0.95);
     let end_at = |factor: f64| -> Vec<f64> {
         run(&model.with_ua_scale(factor))
             .map(|s| s.temps_c.last().cloned().unwrap_or_default())
             .unwrap_or_default()
     };
-    let end_low_ua = end_at(1.0 - u); // less heat loss: warmer end
-    let end_high_ua = end_at(1.0 + u); // more heat loss: colder end
-    let summaries = model.summarise(&sim, profile.alerts.frost_threshold_c);
+    Ok(RoomsRun {
+        summaries: model.summarise(&sim, profile.alerts.frost_threshold_c),
+        end_cold_c: end_at(1.0 + u),
+        end_warm_c: end_at(1.0 - u),
+        heating_kwh: sim.heating_kwh,
+    })
+}
+
+fn rooms_demo_text(
+    profile: &HouseProfile,
+    whole: &ThermalModel,
+    uncertainty_pct: f64,
+    uncertainty_label: &str,
+) -> String {
+    let run = match run_rooms(profile, whole, uncertainty_pct, &synthetic_forecast()) {
+        Ok(r) => r,
+        Err(e) => return format!("Multi-room simulation refused: {e}\n"),
+    };
     let mut out = format!(
         "Whole-house model split into rooms (heat loss {:.0} W/K, thermal mass {:.0} MJ/K):\n",
         whole.ua_w_per_k,
@@ -908,15 +938,15 @@ fn rooms_demo_text(
         "{:<12} {:>7} {:>7} {:>7} {:>16} {:>14} {}\n",
         "room", "min °C", "max °C", "end °C", "end range °C", "h below setpt", ""
     ));
-    for (i, s) in summaries.iter().enumerate() {
+    for (i, s) in run.summaries.iter().enumerate() {
         out.push_str(&format!(
             "{:<12} {:>7.1} {:>7.1} {:>7.1} {:>7.1}–{:<8.1} {:>14} {}\n",
             s.name,
             s.min_c,
             s.max_c,
             s.final_c,
-            end_high_ua.get(i).copied().unwrap_or(f64::NAN),
-            end_low_ua.get(i).copied().unwrap_or(f64::NAN),
+            run.end_cold_c.get(i).copied().unwrap_or(f64::NAN),
+            run.end_warm_c.get(i).copied().unwrap_or(f64::NAN),
             s.hours_below_setpoint
                 .map(|h| format!("{h:.0}"))
                 .unwrap_or_else(|| "—".to_string()),
@@ -930,10 +960,23 @@ fn rooms_demo_text(
             }
         ));
     }
+    let shares: Vec<String> = profile
+        .rooms
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {:.0}% of house / {:.0}% of radiators",
+                r.name,
+                r.house_share * 100.0,
+                r.heating_share * 100.0
+            )
+        })
+        .collect();
+    out.push_str(&format!("Assumed shares: {}.\n", shares.join("; ")));
     out.push_str(&format!(
         "Heat delivered over the week: {:.0} kWh of heat (~{:.0} kWh of {} at assumed efficiency). Estimate.\n",
-        sim.heating_kwh,
-        sim.heating_kwh / profile.heating.efficiency(),
+        run.heating_kwh,
+        run.heating_kwh / profile.heating.efficiency(),
         profile.heating.fuel_name()
     ));
     out.push_str(&format!(
@@ -941,10 +984,179 @@ fn rooms_demo_text(
     ));
     out.push_str(
         "Room shares, radiator shares and internal-wall coupling are assumed, not measured — \
-         fitting rooms separately needs per-room temperature series. The whole-house model \
+         fitting rooms separately needs per-room temperature series. Edit the shares on the \
+         dashboard (--serve); they are saved in the settings file. The whole-house model \
          remains the default for advice and alerts. Advisory only: nothing is switched.\n",
     );
     out
+}
+
+/// Dashboard rooms card (slice 9b): the multi-room model where people
+/// actually look, with the assumptions on the card — per-room
+/// min/max/end temperatures over the forecast week, end range at
+/// ±whole-house uncertainty, frost-risk flagging, and (on the home
+/// dashboard, for a saved house) editable house/radiator share
+/// percentages saved back to the settings file. Plain English
+/// throughout: room parameters are an assumed split of the
+/// whole-house model, not measured or fitted per room, and the
+/// whole-house model remains the default for advice and alerts.
+fn rooms_card_html(
+    profile: &HouseProfile,
+    forecast: &Forecast,
+    weather_note: &str,
+    learned: Option<&LearnedModel>,
+    editable: bool,
+    is_saved: bool,
+) -> String {
+    let (whole, learning) = match learned {
+        Some(l) => (l.model, l.learning_state()),
+        None => (
+            ThermalModel::from_profile(profile),
+            LearningState::prior_only(),
+        ),
+    };
+    let run = match run_rooms(profile, &whole, learning.uncertainty_pct, forecast) {
+        Ok(r) => r,
+        Err(e) => {
+            return format!(
+                "<div class=card><h2>Rooms — assumed split of the whole house</h2><p>Room view unavailable: {}.</p></div>",
+                esc(&e)
+            )
+        }
+    };
+    let split_kind = if profile.rooms == sample_room_shares() {
+        "the sample-house split (front room, kitchen, two bedrooms)"
+    } else {
+        "your edited split, saved in the settings file"
+    };
+    let rows: String = run
+        .summaries
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let share = &profile.rooms[i];
+            let frost = if s.frost_risk {
+                format!(
+                    "<strong>FROST RISK</strong> (at/below {:.0} °C for {:.0} h)",
+                    profile.alerts.frost_threshold_c, s.hours_at_or_below_frost_c
+                )
+            } else {
+                "—".to_string()
+            };
+            format!(
+                "<tr><td>{}</td><td>{:.0}%</td><td>{:.0}%</td><td>{:.1} °C</td><td>{:.1} °C</td><td>{:.1} °C ({:.1}–{:.1})</td><td>{frost}</td></tr>",
+                esc(&s.name),
+                share.house_share * 100.0,
+                share.heating_share * 100.0,
+                s.min_c,
+                s.max_c,
+                s.final_c,
+                run.end_cold_c.get(i).copied().unwrap_or(f64::NAN),
+                run.end_warm_c.get(i).copied().unwrap_or(f64::NAN),
+            )
+        })
+        .collect();
+    let assumed_detail: Vec<String> = profile
+        .rooms
+        .iter()
+        .map(|r| {
+            format!(
+                "{}: {:.0} W internal gains{}",
+                esc(&r.name),
+                r.internal_gain_w,
+                r.setpoint_c
+                    .map(|sp| format!(", reporting setpoint {sp:.1} °C"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect();
+    let edit_block = if editable && is_saved {
+        let fields: String = profile
+            .rooms
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                format!(
+                    "<label>{} — share of house %</label><input name=\"house_pct_{i}\" type=\"number\" step=\"1\" min=\"1\" max=\"97\" value=\"{:.0}\">\
+                     <label>{} — share of radiators % (0 = radiator off)</label><input name=\"heating_pct_{i}\" type=\"number\" step=\"1\" min=\"0\" max=\"100\" value=\"{:.0}\">",
+                    esc(&r.name),
+                    r.house_share * 100.0,
+                    esc(&r.name),
+                    r.heating_share * 100.0,
+                )
+            })
+            .collect();
+        format!(
+            "<form method=\"post\" action=\"/rooms\">{fields}<p><button>Save room shares</button></p></form>\
+             <small>Percentages are rescaled to add up to 100%, keeping the relative sizes you typed, and saved in the settings file on this device. Bigger rooms and leakier outside walls mean a bigger share of the house; radiator share is roughly radiator size compared with the others. Guesses are fine — they stay labelled as assumptions, they do not become measurements.</small>"
+        )
+    } else if editable {
+        "<p><small>These are the sample-house shares. Set up your house above and save it, then the shares become editable here and are kept in the settings file.</small></p>".to_string()
+    } else {
+        "<p><small>Edit the room shares on the dashboard home page; they are saved in the settings file.</small></p>".to_string()
+    };
+    format!(
+        "<div class=card><h2>Rooms — assumed split of the whole house</h2>\
+         <p>How the rooms might differ over the next 7 days on the usual timer (06:00–09:00 / 15:30–22:30), splitting the whole-house model (heat loss {:.0} W/K) by {split_kind}. {}</p>\
+         <table><tr><th>Room</th><th>Share of house</th><th>Radiator share</th><th>Min</th><th>Max</th><th>End of week (range)</th><th>Frost</th></tr>{rows}</table>\
+         <p>Uncertainty: {}; the end-of-week range re-runs the front-room thermostat with whole-house heat loss ±{:.0}%.</p>\
+         <p><small>Honest labelling: room shares, radiator shares, internal gains ({}) and internal-wall coupling are <strong>assumed splits of the whole-house model — not measured and not fitted per room</strong>. Whole-house meter data alone cannot tell rooms apart; fitting rooms separately needs per-room temperature series. The whole-house model above remains the default for advice and alerts. Advisory only — nothing is switched.</small></p>\
+         {edit_block}</div>",
+        whole.ua_w_per_k,
+        esc(weather_note),
+        esc(&learning.label),
+        learning.uncertainty_pct,
+        assumed_detail.join("; "),
+    )
+}
+
+/// Apply the dashboard room-share form to a profile's assumed split:
+/// percentages per room, rescaled to sum to 100% by the core.
+/// Names, internal gains and reporting setpoints are preserved —
+/// the form edits shares only.
+fn apply_room_share_form(profile: &HouseProfile, body: &str) -> Result<Vec<RoomShare>, String> {
+    let mut shares = profile.rooms.clone();
+    for (i, share) in shares.iter_mut().enumerate() {
+        let house_pct: f64 = form_field(body, &format!("house_pct_{i}"))
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| format!("{}: share of house is missing or not a number", share.name))?;
+        let heating_pct: f64 = form_field(body, &format!("heating_pct_{i}"))
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| format!("{}: radiator share is missing or not a number", share.name))?;
+        share.house_share = house_pct;
+        share.heating_share = heating_pct;
+    }
+    normalise_room_shares(&shares)
+}
+
+/// POST /rooms: save edited room shares to the settings file and
+/// re-render the dashboard with a plain-English outcome. Refuses —
+/// saving nothing — when there is no saved house yet (the example
+/// house must not silently become the user's setup) or the form
+/// values are unusable.
+fn rooms_page(body: &str) -> String {
+    let (mut profile, is_saved) = load_profile(None);
+    if !is_saved {
+        return page_with_notice(Some(
+            "Room shares not saved: set up and save your house first, then edit the shares here. Nothing was changed.",
+        ));
+    }
+    match apply_room_share_form(&profile, body) {
+        Ok(shares) => {
+            profile.rooms = shares;
+            match std::fs::write(settings_path(), profile.to_settings()) {
+                Ok(()) => page_with_notice(Some(
+                    "Room shares saved (rescaled to add up to 100%) in the settings file. They remain assumed splits of the whole-house model, not measurements — the whole-house model stays the default for advice and alerts.",
+                )),
+                Err(e) => page_with_notice(Some(&format!(
+                    "Room shares not saved: could not write the settings file ({e}). Nothing was changed."
+                ))),
+            }
+        }
+        Err(e) => page_with_notice(Some(&format!(
+            "Room shares not saved: {e}. Nothing was changed."
+        ))),
+    }
 }
 
 /// `--sample-rooms [file]`: write the sample multi-room scenario JSON
@@ -1268,9 +1480,47 @@ const MANIFEST: &str = r##"{"name":"BuildingManager","short_name":"BuildingManag
 const SERVICE_WORKER: &str = "self.addEventListener('fetch',e=>{e.respondWith(fetch(e.request).catch(()=>caches.match('/')))});self.addEventListener('install',e=>{e.waitUntil(caches.open('bm1').then(c=>c.add('/')))});";
 
 fn page() -> String {
+    page_with_notice(None)
+}
+
+fn page_with_notice(notice: Option<&str>) -> String {
     // One responsive page: desktop browser and both phones (iOS + Android
     // install it to the home screen as a PWA). Wizard steps come from
     // bm-core so every shell asks the same questions in the same order.
+    // The rooms card (slice 9b) uses the live forecast for the saved
+    // (or example) house, with the established labelled synthetic
+    // fallback — synthetic weather is never passed off as a forecast.
+    let (profile, is_saved) = load_profile(None);
+    let (forecast, weather_note) = match fetch_forecast(&profile.postcode) {
+        Ok((forecast, (lat, lon))) => (
+            forecast,
+            format!(
+                "Live 7-day forecast for weather location {lat:.3}, {lon:.3} — only coordinates were sent to the weather service."
+            ),
+        ),
+        Err(e) => (
+            synthetic_forecast(),
+            format!(
+                "Live forecast unavailable ({e}) — showing a synthetic weather week, not a real forecast."
+            ),
+        ),
+    };
+    let rooms = rooms_card_html(
+        &profile,
+        &forecast,
+        &weather_note,
+        load_learned().as_ref(),
+        true,
+        is_saved,
+    );
+    let notice_html = notice
+        .map(|n| {
+            format!(
+                "<div class=\"card\"><p><strong>{}</strong></p></div>",
+                esc(n)
+            )
+        })
+        .unwrap_or_default();
     let learning = format!("{}{}", bright_card_html(), learning_card_html());
     let steps: String = WizardStep::all()
         .iter()
@@ -1306,7 +1556,7 @@ li{{margin:.6rem 0}}small{{color:#b9cdd6}}</style></head><body><main>
 <label>Standing charge p/day (blank = price-cap average)</label><input name="standing" type="number" step="0.01" min="0">
 <p><button>Estimate my house</button></p></form>
 <small>On your phone: Share → Add to Home Screen (iPhone) or ⋮ → Install app (Android).</small></div>
-{learning}<div class="card"><h2>How setup works</h2><ol>{steps}</ol></div>
+{notice_html}{learning}{rooms}<div class="card"><h2>How setup works</h2><ol>{steps}</ol></div>
 <script>if('serviceWorker' in navigator){{navigator.serviceWorker.register('/sw.js')}}</script>
 </main></body></html>"##
     )
@@ -1411,6 +1661,9 @@ fn estimate_page(query: &str) -> String {
             enabled: param(query, "alerts").as_deref() != Some("off"),
             ..AlertSettings::default()
         },
+        // Room shares edited on the dashboard (slice 9b) carry over,
+        // so the rooms card below shows the user's split, not a reset.
+        rooms: load_profile(None).0.rooms,
     };
     // Live weather end to end: postcode → coordinates → Open-Meteo
     // forecast → advisory outlook. On any failure, synthetic weather is
@@ -1519,6 +1772,7 @@ fn outlook_card_html(
         esc(&outlook.tariff_description),
         esc(&outlook.uncertainty_label),
     ) + &alerts_card_html(profile, forecast, learned, &load_observed(None))
+        + &rooms_card_html(profile, forecast, weather_note, learned, false, true)
 }
 
 /// Dashboard learning card: current fitted state (or honest absence of
@@ -1721,6 +1975,8 @@ fn serve(port: u16) {
             ("text/html; charset=utf-8", bright_page(&body))
         } else if method == "POST" && path == "/import" {
             ("text/html; charset=utf-8", import_page(&body))
+        } else if method == "POST" && path == "/rooms" {
+            ("text/html; charset=utf-8", rooms_page(&body))
         } else if let Some(q) = path.strip_prefix("/estimate?") {
             ("text/html; charset=utf-8", estimate_page(q))
         } else {
@@ -2230,5 +2486,110 @@ mod rooms_tests {
         assert!(text.contains("±30%"), "{text}");
         assert!(text.contains("nothing is switched"), "{text}");
         assert!(sample_multi_room_scenario_json(&model).contains("multi_room_example"));
+        assert!(text.contains("Assumed shares:"), "{text}");
+        assert!(text.contains("whole-house model"), "{text}");
+    }
+
+    #[test]
+    fn rooms_card_labels_assumptions_and_edit_form_only_when_saved() {
+        let profile = example_profile();
+        let card = rooms_card_html(
+            &profile,
+            &synthetic_forecast(),
+            "synthetic weather week, not a real forecast.",
+            None,
+            true,
+            true,
+        );
+        for name in ["Front room", "Kitchen", "Bedroom 1", "Bedroom 2"] {
+            assert!(card.contains(name), "{card}");
+        }
+        assert!(
+            card.contains("assumed splits of the whole-house model"),
+            "{card}"
+        );
+        assert!(
+            card.contains("not measured and not fitted per room"),
+            "{card}"
+        );
+        assert!(
+            card.contains("whole-house model above remains the default for advice and alerts"),
+            "{card}"
+        );
+        assert!(card.contains("sample-house split"), "{card}");
+        assert!(card.contains("action=\"/rooms\""), "{card}");
+        assert!(card.contains("name=\"house_pct_0\""), "{card}");
+        assert!(card.contains("±30%"), "{card}");
+        // Example (unsaved) house: shares shown, no save form — the
+        // example must not silently become the user's setup.
+        let unsaved = rooms_card_html(
+            &profile,
+            &synthetic_forecast(),
+            "synthetic weather week, not a real forecast.",
+            None,
+            true,
+            false,
+        );
+        assert!(!unsaved.contains("action=\"/rooms\""), "{unsaved}");
+        assert!(unsaved.contains("Set up your house"), "{unsaved}");
+        // Outlook version: table only, points at the dashboard to edit.
+        let outlook = rooms_card_html(
+            &profile,
+            &synthetic_forecast(),
+            "synthetic weather week, not a real forecast.",
+            None,
+            false,
+            true,
+        );
+        assert!(!outlook.contains("action=\"/rooms\""), "{outlook}");
+        assert!(
+            outlook.contains("Edit the room shares on the dashboard"),
+            "{outlook}"
+        );
+    }
+
+    #[test]
+    fn rooms_card_flags_frost_risk_room() {
+        // Cold house: comfort/setback at 5 °C keeps rooms at/below the
+        // 7 °C frost threshold, so the card must flag it.
+        let mut profile = example_profile();
+        profile.comfort_c = 5.0;
+        profile.night_setback_c = 5.0;
+        let card = rooms_card_html(
+            &profile,
+            &synthetic_forecast(),
+            "synthetic weather week, not a real forecast.",
+            None,
+            false,
+            true,
+        );
+        assert!(card.contains("FROST RISK"), "{card}");
+    }
+
+    #[test]
+    fn room_share_form_rescales_preserves_and_refuses_nonsense() {
+        let profile = example_profile();
+        // Percentages summing to 110 / 90 rescale to 100, keeping
+        // names, gains and setpoints.
+        let body = "house_pct_0=55&heating_pct_0=45&house_pct_1=22&heating_pct_1=18&\
+                    house_pct_2=22&heating_pct_2=18&house_pct_3=11&heating_pct_3=9";
+        let shares = apply_room_share_form(&profile, body).unwrap();
+        assert!((shares[0].house_share - 0.5).abs() < 1e-9);
+        assert!((shares[0].heating_share - 0.5).abs() < 1e-9);
+        assert_eq!(shares[1].name, "Kitchen");
+        assert_eq!(shares[1].internal_gain_w, 120.0);
+        assert_eq!(shares[1].setpoint_c, Some(20.0));
+        // Radiator off in one room is allowed; nowhere is not.
+        let off = "house_pct_0=34&heating_pct_0=50&house_pct_1=22&heating_pct_1=25&\
+                   house_pct_2=22&heating_pct_2=25&house_pct_3=22&heating_pct_3=0";
+        assert!(apply_room_share_form(&profile, off).is_ok());
+        let none = "house_pct_0=34&heating_pct_0=0&house_pct_1=22&heating_pct_1=0&\
+                    house_pct_2=22&heating_pct_2=0&house_pct_3=22&heating_pct_3=0";
+        assert!(apply_room_share_form(&profile, none).is_err());
+        // Missing / non-numeric / zero house share refused.
+        assert!(apply_room_share_form(&profile, "house_pct_0=34").is_err());
+        let zero = "house_pct_0=0&heating_pct_0=50&house_pct_1=22&heating_pct_1=25&\
+                    house_pct_2=22&heating_pct_2=25&house_pct_3=22&heating_pct_3=0";
+        assert!(apply_room_share_form(&profile, zero).is_err());
     }
 }
