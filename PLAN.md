@@ -41,8 +41,10 @@ crates/bm-core/      pure Rust, zero dependencies
                      learning/tariff/rooms evidence — heat-start
                      timing, cold-room/frost prompt, cheap tariff
                      window, learning/room-series data gaps, fitted
-                     equivalent-gain correction worth typing in;
-                     each with evidence, uncertainty, validity
+                     equivalent-gain correction worth typing in
+                     (superseded by a fitted slice-13 joint share
+                     split where earned); each with evidence,
+                     uncertainty, validity
                      window, setpoints clamped 12–22 °C, explicit
                      "suggestion only — nothing is switched";
                      quiet-hours aware (frost/heat-start break
@@ -63,7 +65,22 @@ crates/bm-core/      pure Rust, zero dependencies
                      with approximate interval only where
                      coverage/duration/context gates are met,
                      else "not enough data to fit" with reasons;
-                     corrections suggested, never applied
+                     corrections suggested, never applied.
+                     Slice 13 adds a joint radiator/house-share/
+                     gain fit on the same series (simulation-error
+                     damped Gauss–Newton, shares sum to 100%,
+                     house share moves UA+C together as typed,
+                     whole-house UA/C scale fitted jointly and
+                     reported as a diagnostic only, coupling held
+                     assumed), gated harder for identifiability:
+                     every room fittable, ≥10 days, ≥300 compared
+                     half-hours/room, outside varied ≥4 °C,
+                     heating range ≥2000 W, share standard errors
+                     ≤2 points, gain ≤60 W, totals-scale ≤5%,
+                     corrections bounded (±15 points, ±500 W —
+                     at-bound refused), otherwise "not
+                     identifiable from this series" with reasons;
+                     typed values suggested, never applied
   controller         deterministic, clamped 12–22 °C, anti-short-cycle
   weather            postcodes.io + Open-Meteo URL builders / parsers,
                      forecast + daily summaries, synthetic fallback
@@ -113,13 +130,19 @@ crates/bm-desktop/   Windows/Mac/Linux binary
                      shares/gains/setpoints/coupling
   --sample-rooms     sample multi-room scenario JSON
   --check-rooms      validate a per-room temperature export +
-                     coverage/residuals/gated correction report;
-                     records/applies nothing; dashboard rooms card
-                     shows the same check when
-                     buildingmanager-rooms-temp.csv/.json sits
-                     next to the settings
+                     coverage/residuals/gated correction report
+                     incl. slice-13 joint share fit or its
+                     refusal reasons; records/applies nothing;
+                     dashboard rooms card shows the same check
+                     when buildingmanager-rooms-temp.csv/.json
+                     sits next to the settings
   --sample-rooms-temp synthetic per-room export, known truth
                      (Kitchen +300 W, Bedroom 1 −150 W vs assumed)
+  --sample-room-shares synthetic per-room export whose truth is a
+                     different split (house 28/30/24/18%,
+                     radiator 30/28/26/16%, gains
+                     100/250/20/80 W), heating varied in blocks
+                     so shares are identifiable
   --suggestions      bounded supervisor suggestions (slice 12):
                      preview records nothing; --record appends
                      shown suggestions to the append-only
@@ -570,9 +593,61 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
       may only rephrase suggestions this engine has decided and
       bounded — that rephrasing layer needs Jeff/a vendor and is not
       started.
-- [ ] Later: per-room fitting beyond equivalent gains (radiator/UA
-      shares, coupling — needs richer series and identifiability
-      care), LLM rephrasing of slice-12 suggestions (needs Jeff/a
+- [x] **Slice 13 (19 Dec 2026):** per-room radiator/UA-share fitting
+      beyond equivalent gains — the "Later" item, gated for
+      identifiability. Joint simulation-error fit in `bm-core`
+      (damped Gauss–Newton, deterministic, no library) over every
+      room together: house share (UA+C together, exactly as typed
+      on the dashboard), radiator share and gains, shares summing
+      to 100%, plus whole-house UA/C scale factors fitted jointly
+      (bounded 0.6–1.5, reported as a diagnostic only, never
+      applied — totals a few percent off, which is normal at ±10%
+      meter-fit uncertainty, otherwise drive the shares to a wild
+      split that still fits the rooms almost perfectly; that failure
+      was found live and is why the scales and the correction bounds
+      exist). Internal-wall coupling stays assumed, not fitted;
+      separating a room's UA share from its C share is not attempted.
+      Gates, all required or the report says "not identifiable from
+      this series" with reasons: every room slice-11 fittable (a
+      joint split needs all rooms), ≥10 days context, ≥300 compared
+      half-hours per room, outside varied ≥4 °C, heating range
+      ≥2000 W (near-constant heating makes radiator share and gains
+      the same signal — collinear, refused in words), room
+      temperatures varied ≥2 °C, Jacobian-covariance standard errors
+      ≤2 percentage points per share / ≤60 W per gain / ≤5% totals
+      scale, parameter correlation ≤0.9998, fitted RMSE ≤0.75 °C and
+      no worse than the assumed split, corrections bounded (shares
+      ±15 points, gains ±500 W from assumed; at-bound refused — a
+      bigger assumption is wrong somewhere). Intervals floored at
+      ±3 points / ±50 W, statistical only. Typed values suggested,
+      never applied or saved; whole-house remains the default for
+      advice/alerts; no settings change, old settings load as
+      before. Surfaced in `--check-rooms` and the dashboard rooms
+      card (same report), `--sample-room-shares [file] [days]`
+      synthetic known-truth split (house 28/30/24/18%, radiator
+      30/28/26/16%, gains 100/250/20/80 W, heating varied in blocks
+      so shares are identifiable — labelled as such), and a slice-12
+      supervisor suggestion naming the typed split when material
+      (≥3 points or ≥75 W), superseding the equivalent-gain
+      suggestion. 60 core + 9 desktop tests (3 new core:
+      known-truth recovery incl. JSON and with whole-house totals
+      5% off — shares within 4 points, UA scale 0.95 recovered;
+      gain-only truth stays near assumed shares or refuses;
+      collinear constant-heating/outside, missing-room subset and
+      2-day sparse refusals; suggestion supersession in the
+      existing suggestions test; 1 desktop test extended).
+      Verified live locally: sample-csv/room/import fitted whole
+      house (UA 220) + `--sample-room-shares` + `--check-rooms`
+      recovered house 27/33/22/18%, radiator 29/31/24/16%, gains
+      91/261/11/77 W (truth above), RMSE 0.04 vs 1.67 °C assumed,
+      totals scale 95%/95% labelled diagnostic; 2-day refusal with
+      reasons; `--suggestions` preview named the typed split and
+      recorded nothing; dashboard card showed the same fit.
+      Advisory only; nothing is switched, no vendor/control/LLM
+      code.
+- [ ] Later: per-room coupling fitting and UA-vs-C share separation
+      (needs richer series and identifiability care beyond slice
+      13), LLM rephrasing of slice-12 suggestions (needs Jeff/a
       vendor; rules/bounds/log already in place), other countries.
 
 ## Safety & honesty rules (non-negotiable)

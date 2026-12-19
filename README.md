@@ -186,11 +186,37 @@ nothing), `--suggestions --record` (append shown suggestions to
 suggestions card, preview only. A future LLM may only rephrase
 suggestions this engine has already decided and bounded. Advisory
 only; nothing is switched.
+Slice 13 (19 Dec 2026): per-room radiator/house-share fitting beyond
+equivalent gains — the assumed split itself can now be fitted, where
+the data can honestly separate it. On the same per-room export,
+`--check-rooms` (and the dashboard rooms card) also runs a joint
+simulation-error fit over all rooms together: house share (heat loss
+and thermal mass together, as typed on the dashboard), radiator
+share and gains, shares summing to 100%, with whole-house totals
+allowed to scale in the fit and reported as a diagnostic only
+(totals a few percent off otherwise drive the shares wild — found
+live, hence the bounds). Internal-wall coupling stays assumed. The
+gates are deliberately stricter than the equivalent-gain fit: every
+room measured and fittable, at least 10 days, outside varied at
+least 4 °C, heating output varied at least 2000 W (near-constant
+heating makes radiator share and gains the same signal), share
+standard errors within 2 percentage points, corrections bounded
+(shares ±15 points, gains ±500 W; at the bound it refuses and says
+a bigger assumption is wrong). Otherwise it says "not identifiable
+from this series" and why. Fitted values are suggested typed values
+only, never applied; a material fitted split also appears as a
+bounded supervisor suggestion, superseding the equivalent-gain one.
+Try `cargo run -p bm-desktop -- --sample-room-shares` for a
+synthetic export whose truth is a different split (house
+28/30/24/18%, radiator 30/28/26/16%, gains 100/250/20/80 W, heating
+varied in blocks so the shares are identifiable), then
+`--check-rooms` on it. The whole-house model remains the default
+for advice and alerts. Advisory only; nothing is switched.
 
 ## Contents
 - `PLAN.md` — product plan and roadmap
-- `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal + multi-room models, UA/C fit, meter-CSV learning loop, safety controller, weather, advisory, alerts, observed-series ingestion, per-room series + gated fit, bounded supervisor suggestions + append-only log
-- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA (incl. rooms card with editable assumed shares/gains/setpoints/coupling, slices 9b/10), `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts [--observed <file>]`, `--check-observed`, `--sample-observed`, `--rooms`, `--sample-rooms`, `--check-rooms`, `--sample-rooms-temp`, `--suggestions [--record|--log]`, `--demo`
+- `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal + multi-room models, UA/C fit, meter-CSV learning loop, safety controller, weather, advisory, alerts, observed-series ingestion, per-room series + gated equivalent-gain and joint radiator/house-share fits, bounded supervisor suggestions + append-only log
+- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA (incl. rooms card with editable assumed shares/gains/setpoints/coupling, slices 9b/10), `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts [--observed <file>]`, `--check-observed`, `--sample-observed`, `--rooms`, `--sample-rooms`, `--check-rooms`, `--sample-rooms-temp`, `--sample-room-shares`, `--suggestions [--record|--log]`, `--demo`
 - `apps/mobile/` — iOS + Android plan (PWA now; Tauri config scaffold for slice 7b, unverified on device)
 - `scenarios/` — example presence/heating scenarios (JSON), `observed_example.csv` (slice-8a observed-export example) `multi_room_example.json` (slice-9a assumed room split) and `rooms_temp_example.csv` (slice-11 synthetic per-room export)
 
