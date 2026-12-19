@@ -263,11 +263,59 @@ synthetic export whose truth is different coupling (10/65/5/55/
 richer, longer evidence than shares), then `--check-rooms` on it.
 The whole-house model remains the default for advice and alerts.
 Advisory only; nothing is switched.
+Slice 15 (19 Dec 2026): heat-loss vs thermal-mass share separation
+— a room's share of the house's thermal mass no longer has to equal
+its share of heat loss (a stone kitchen holds far more heat than
+its outside walls lose; a lightweight front room swings fast). The
+assumed split gains a thermal-mass percentage per room, editable on
+the dashboard rooms card and in the GUI, persisted in the settings
+file (`room_c_shares=…`); it defaults to the heat-loss share, so
+older settings files behave exactly as before. On a measured
+per-room export, `--check-rooms` (and the dashboard rooms card) can
+now also free thermal-mass shares in the joint fit, gated harder
+still than coupling because thermal mass is invisible at steady
+state — only warm-up/cool-down dynamics identify it. It needs a
+longer, dynamically richer series (at least 14 days, outside varied
+at least 6 °C, heating actually cycling on and off, room
+temperatures swinging at least 3 °C), thermal-mass shares pinned to
+±2 percentage points standard error, a material separation, and a
+material improvement over the tied fit; internal-wall coupling is
+held at its assumed (or previously fitted) values during this fit,
+because freeing both weakest separations at once is not
+identifiable. Otherwise it says heat-loss vs thermal-mass is not
+identifiable from this series and why, and thermal mass stays
+following heat-loss share. Fitted percentages are suggested typed
+values only, never applied, with each room's time constant (how
+slowly it warms/cools) shown; a material separation also appears in
+the supervisor suggestion. Try
+`cargo run -p bm-desktop -- --sample-room-ua-c` for a synthetic
+export whose truth is heat-loss shares 34/22/22/22% with
+thermal-mass shares 22/34/26/18% (heavy kitchen, light front room),
+heating cycled in 24-hour blocks, 28 days by default, then
+`--check-rooms` on it. The whole-house model remains the default
+for advice and alerts. Advisory only; nothing is switched.
+Slice 16 (19 Dec 2026): separated shares reach every surface.
+The rooms forecast already simulated with the separated
+thermal-mass shares, but only `--check-rooms` showed what they
+mean: each room's time constant (how slowly it cools on its own
+heat loss, coupling excluded — the same definition everywhere).
+Now `--rooms`, the dashboard rooms card (new column) and the GUI
+rooms table show per-room time constants, the 7-day advisory
+notes when shares are separated (fastest/slowest room, and
+plainly that the whole-house advisory figures do not change
+with the room split because its totals are preserved — the
+rooms view and cold-room suggestion are where separation
+bites), and cold-room suggestion evidence names the room's
+time constant and shares. Uncertainty wording now states its
+scope: the ±% range covers whole-house heat-loss uncertainty
+only, not room heat-loss/thermal-mass share uncertainty
+(assumed split, not measured). Advisory only; nothing is
+switched.
 
 ## Contents
 - `PLAN.md` — product plan and roadmap
-- `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal + multi-room models, UA/C fit, meter-CSV learning loop, safety controller, weather, advisory, alerts, observed-series ingestion, per-room series + gated equivalent-gain, joint radiator/house-share and internal-wall coupling fits, bounded supervisor suggestions + append-only log
-- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA (incl. rooms card with editable assumed shares/gains/setpoints/coupling, slices 9b/10), `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts [--observed <file>]`, `--check-observed`, `--sample-observed`, `--rooms`, `--sample-rooms`, `--check-rooms`, `--sample-rooms-temp`, `--sample-room-shares`, `--sample-room-couplings`, `--suggestions [--record|--log]`, `--demo`
+- `crates/bm-core/` — shared core: UK postcode, house profile/priors, wizard steps, thermal + multi-room models, UA/C fit, meter-CSV learning loop, safety controller, weather, advisory, alerts, observed-series ingestion, per-room series + gated equivalent-gain, joint radiator/house-share, internal-wall coupling and heat-loss/thermal-mass separation fits, bounded supervisor suggestions + append-only log
+- `crates/bm-desktop/` — desktop binary: CLI wizard (incl. Bright onboarding, flat/two-rate tariff, alerts on/off), `--serve` web UI/PWA (incl. rooms card with editable assumed heat-loss/thermal-mass/radiator shares/gains/setpoints/coupling, slices 9b/10/15), `--forecast`, `--import-csv [room.csv]`/`--sample-csv`/`--sample-room-csv`, `--bright-setup`/`--bright`, `--tariff`, `--alerts [--observed <file>]`, `--check-observed`, `--sample-observed`, `--rooms`, `--sample-rooms`, `--check-rooms`, `--sample-rooms-temp`, `--sample-room-shares`, `--sample-room-couplings`, `--sample-room-ua-c`, `--suggestions [--record|--log]`, `--demo`
 - `apps/mobile/` — iOS + Android plan (PWA now; Tauri config scaffold for slice 7b, unverified on device)
 - `scenarios/` — example presence/heating scenarios (JSON), `observed_example.csv` (slice-8a observed-export example) `multi_room_example.json` (slice-9a assumed room split) and `rooms_temp_example.csv` (slice-11 synthetic per-room export)
 

@@ -434,7 +434,9 @@ pub struct HouseProfile {
     /// hours, anti-nag repeat interval. Delivery (push) is slice 7b.
     pub alerts: AlertSettings,
     /// Assumed room split of the whole-house model (slices 9a/9b):
-    /// each room's share of heat loss/thermal mass and of radiator
+    /// each room's share of heat loss, of thermal mass (slice 15 —
+    /// equal to the heat-loss share until edited/fitted separately)
+    /// and of radiator
     /// output. Assumed, never measured or fitted — whole-house meter
     /// data alone cannot identify room parameters — so the dashboard
     /// shows and lets the user edit the shares, and every room figure
@@ -582,7 +584,7 @@ impl HouseProfile {
              alert_dog_home_threshold_c={:.1}\nalert_frost_threshold_c={:.1}\n\
              alert_quiet_start_hour={:.2}\nalert_quiet_end_hour={:.2}\n\
              alert_repeat_after_hours={:.1}\nalert_hysteresis_c={:.1}\n\
-             room_shares={}\nroom_couplings={}\n\
+             room_shares={}\nroom_c_shares={}\nroom_couplings={}\n\
              prior_ua_w_per_k={:.0}\nprior_tau_hours={:.1}\n",
             self.postcode,
             self.house_type_key(),
@@ -613,6 +615,7 @@ impl HouseProfile {
             self.alerts.repeat_after_hours,
             self.alerts.hysteresis_c,
             room_shares_to_settings(&self.rooms),
+            room_c_shares_to_settings(&self.rooms),
             room_couplings_to_settings(&self.room_couplings),
             self.prior_ua_w_per_k(),
             self.prior_tau_hours(),
@@ -736,6 +739,13 @@ impl HouseProfile {
         let rooms = get("room_shares")
             .and_then(|line| room_shares_from_settings(&line))
             .unwrap_or_else(sample_room_shares);
+        // Slice-15 assumed thermal-mass shares. Absent in every
+        // pre-slice-15 settings file: thermal mass follows heat-loss
+        // share, exactly as those builds split the house. A corrupt
+        // line falls back to the same, never blocks the profile.
+        let rooms = get("room_c_shares")
+            .and_then(|line| room_c_shares_from_settings(&line, &rooms))
+            .unwrap_or(rooms);
         // Slice-10 assumed internal-wall coupling. Absent in every
         // pre-slice-10 settings file: the couplings those builds used
         // implicitly apply (sample house for four rooms, 40 W/K
@@ -1034,14 +1044,26 @@ pub struct MultiRoomModel {
 }
 
 /// How one room takes its share of a whole-house model. `house_share`
-/// splits both UA and C (so room time constants start equal to the
-/// whole house's); heating share and setpoint are separate because
+/// splits heat loss (UA) and `thermal_mass_share` splits thermal
+/// mass (C); they start equal (room time constants equal to the
+/// whole house's) and slice 15 can separate them where a measured
+/// series earns it. Heating share and setpoint are separate because
 /// radiators are rarely sized exactly to room losses — that mismatch
 /// is precisely why bedrooms undershoot and kitchens overshoot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoomShare {
     pub name: String,
+    /// Share of whole-house heat loss (UA). Historically also the
+    /// thermal-mass share; since slice 15 the two can differ (a
+    /// stone kitchen can hold far more heat than its share of the
+    /// outside walls loses), so this is heat loss only.
     pub house_share: f64,
+    /// Share of whole-house thermal mass (C). Defaults to
+    /// `house_share` everywhere a split is first assumed, so older
+    /// settings and the sample house behave exactly as before;
+    /// edited separately on the dashboard or suggested by the
+    /// slice-15 gated fit. Shares sum to 1 across rooms.
+    pub thermal_mass_share: f64,
     pub heating_share: f64,
     pub internal_gain_w: f64,
     pub setpoint_c: Option<f64>,
@@ -1081,6 +1103,96 @@ pub struct RoomSummary {
     pub frost_risk: bool,
 }
 
+/// One room's time constant under the assumed split (slice 16):
+/// how slowly the room cools on its own heat loss,
+/// tau = (thermal-mass share × whole-house C) /
+/// (heat-loss share × whole-house UA). Internal-wall coupling is
+/// excluded, matching the slice-15 fit report's definition, so the
+/// forecast/advisory/suggestion surfaces and `--check-rooms` quote
+/// the same number for the same split. Equal heat-loss and
+/// thermal-mass shares give the whole-house time constant; a
+/// separated thermal-mass share (slice 15) makes the room slower
+/// (heavy) or faster (light) than the house average. Assumed, not
+/// measured, wherever it is shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomTimeConstant {
+    pub name: String,
+    pub house_share: f64,
+    pub thermal_mass_share: f64,
+    /// None when the room has no own heat loss (or the whole-house
+    /// model is unusable): it then has no own time constant, only
+    /// coupling to its neighbours.
+    pub tau_hours: Option<f64>,
+}
+
+impl RoomTimeConstant {
+    /// Thermal-mass share materially different from heat-loss share
+    /// (the ≥3-point materiality threshold the slice-15 suggestion
+    /// already uses).
+    pub fn separated(&self) -> bool {
+        (self.thermal_mass_share - self.house_share).abs() >= 0.03
+    }
+}
+
+/// Per-room time constants for an assumed split of a whole-house
+/// model (slice 16). Pure arithmetic on the shares — the split
+/// preserves whole-house UA and C totals, so separating shares
+/// moves room time constants apart without changing the
+/// whole-house model the 7-day advisory runs on.
+pub fn room_time_constants(
+    whole: &ThermalModel,
+    shares: &[RoomShare],
+) -> Vec<RoomTimeConstant> {
+    let whole_tau = if whole.ua_w_per_k.is_finite()
+        && whole.ua_w_per_k > 0.0
+        && whole.c_j_per_k.is_finite()
+        && whole.c_j_per_k > 0.0
+    {
+        Some(whole.tau_hours())
+    } else {
+        None
+    };
+    shares
+        .iter()
+        .map(|s| RoomTimeConstant {
+            name: s.name.clone(),
+            house_share: s.house_share,
+            thermal_mass_share: s.thermal_mass_share,
+            tau_hours: match whole_tau {
+                Some(tau)
+                    if s.house_share.is_finite()
+                        && s.house_share > 0.0
+                        && s.thermal_mass_share.is_finite()
+                        && s.thermal_mass_share > 0.0 =>
+                {
+                    Some(tau * s.thermal_mass_share / s.house_share)
+                }
+                _ => None,
+            },
+        })
+        .collect()
+}
+
+/// Plain-English room time constants, shared by every shell so the
+/// wording (and its honesty labels) cannot drift between surfaces.
+pub fn room_time_constants_text(whole: &ThermalModel, shares: &[RoomShare]) -> String {
+    let taus = room_time_constants(whole, shares);
+    if taus.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = taus
+        .iter()
+        .map(|t| match t.tau_hours {
+            Some(tau) => format!("{} ~{tau:.0} h", t.name),
+            None => format!("{} no own heat loss, so no own time constant", t.name),
+        })
+        .collect();
+    format!(
+        "Room time constants (assumed split, not measured; how slowly each room cools on its own heat loss, internal-wall coupling excluded): {}. A thermal-mass share bigger than the heat-loss share means a slower, heavier room; equal shares cool at the whole-house rate.",
+        parts.join("; ")
+    )
+}
+
 impl MultiRoomModel {
     pub fn total_ua_w_per_k(&self) -> f64 {
         self.rooms.iter().map(|r| r.ua_w_per_k).sum()
@@ -1090,8 +1202,11 @@ impl MultiRoomModel {
     }
 
     /// Split a whole-house model (prior or fitted) into rooms. The
-    /// split preserves total UA and total C exactly; house shares must
-    /// sum to 1 (within 1e-6) so nothing is silently invented or lost.
+    /// split preserves total UA and total C exactly; heat-loss shares
+    /// and thermal-mass shares must each sum to 1 (within 1e-6) so
+    /// nothing is silently invented or lost. They may differ per
+    /// room (slice 15): a heavy room warms and cools more slowly
+    /// than its heat-loss share alone would suggest.
     pub fn split_whole_house(
         whole: &ThermalModel,
         shares: &[RoomShare],
@@ -1110,12 +1225,18 @@ impl MultiRoomModel {
                 "room house shares must sum to 1 (got {total_share:.4})"
             ));
         }
+        let total_c_share: f64 = shares.iter().map(|s| s.thermal_mass_share).sum();
+        if (total_c_share - 1.0).abs() > 1e-6 {
+            return Err(format!(
+                "room thermal-mass shares must sum to 1 (got {total_c_share:.4})"
+            ));
+        }
         let rooms = shares
             .iter()
             .map(|s| Room {
                 name: s.name.clone(),
                 ua_w_per_k: whole.ua_w_per_k * s.house_share,
-                c_j_per_k: whole.c_j_per_k * s.house_share,
+                c_j_per_k: whole.c_j_per_k * s.thermal_mass_share,
                 heating_share: s.heating_share,
                 internal_gain_w: s.internal_gain_w,
                 setpoint_c: s.setpoint_c,
@@ -1465,6 +1586,7 @@ pub fn sample_room_shares() -> Vec<RoomShare> {
     let share = |name: &str, house: f64, heating: f64, gain: f64, setpoint: f64| RoomShare {
         name: name.to_string(),
         house_share: house,
+        thermal_mass_share: house,
         heating_share: heating,
         internal_gain_w: gain,
         setpoint_c: Some(setpoint),
@@ -1591,10 +1713,11 @@ pub fn room_couplings_from_settings(line: &str, room_count: usize) -> Option<Vec
     Some(couplings)
 }
 
-/// Check an assumed room split is usable, in plain English. House
-/// shares must be positive (a room with no share would have no
-/// thermal mass) and sum to 1; radiator shares may be zero (radiator
-/// off / no radiator) but at least one room must receive heat.
+/// Check an assumed room split is usable, in plain English. Heat-loss
+/// and thermal-mass shares must be positive (a room with no thermal
+/// mass would swing instantly) and each sum to 1; radiator shares may
+/// be zero (radiator off / no radiator) but at least one room must
+/// receive heat.
 pub fn validate_room_shares(shares: &[RoomShare]) -> Result<(), String> {
     if shares.is_empty() || shares.len() > 12 {
         return Err("room split needs between 1 and 12 rooms".to_string());
@@ -1609,6 +1732,12 @@ pub fn validate_room_shares(shares: &[RoomShare]) -> Result<(), String> {
         if !room.house_share.is_finite() || room.house_share <= 0.0 {
             return Err(format!(
                 "room '{}' needs a positive share of the house",
+                room.name
+            ));
+        }
+        if !room.thermal_mass_share.is_finite() || room.thermal_mass_share <= 0.0 {
+            return Err(format!(
+                "room '{}' needs a positive share of the thermal mass",
                 room.name
             ));
         }
@@ -1636,6 +1765,12 @@ pub fn validate_room_shares(shares: &[RoomShare]) -> Result<(), String> {
             "room house shares must sum to 1 (got {house_total:.4})"
         ));
     }
+    let c_total: f64 = shares.iter().map(|r| r.thermal_mass_share).sum();
+    if (c_total - 1.0).abs() > 1e-6 {
+        return Err(format!(
+            "room thermal-mass shares must sum to 1 (got {c_total:.4})"
+        ));
+    }
     if shares.iter().map(|r| r.heating_share).sum::<f64>() <= 0.0 {
         return Err("at least one room needs a radiator share above zero".to_string());
     }
@@ -1643,16 +1778,20 @@ pub fn validate_room_shares(shares: &[RoomShare]) -> Result<(), String> {
 }
 
 /// The editing path (slice 9b dashboard form): percentages a person
-/// typed rarely sum to exactly 100, so rescale house and radiator
-/// shares proportionally to sum to 1 — the relative sizes the user
-/// asked for are kept, and the dashboard shows the rescaled values.
-/// Refuses nonsense (non-positive house share, no radiator anywhere)
-/// rather than silently inventing a split.
+/// typed rarely sum to exactly 100, so rescale heat-loss, thermal-mass
+/// and radiator shares proportionally to sum to 1 — the relative sizes
+/// the user asked for are kept, and the dashboard shows the rescaled
+/// values. Refuses nonsense (non-positive shares, no radiator
+/// anywhere) rather than silently inventing a split.
 pub fn normalise_room_shares(shares: &[RoomShare]) -> Result<Vec<RoomShare>, String> {
     let house_total: f64 = shares.iter().map(|r| r.house_share).sum();
+    let c_total: f64 = shares.iter().map(|r| r.thermal_mass_share).sum();
     let heating_total: f64 = shares.iter().map(|r| r.heating_share).sum();
     if !house_total.is_finite() || house_total <= 0.0 {
         return Err("room house shares must add up to more than zero".to_string());
+    }
+    if !c_total.is_finite() || c_total <= 0.0 {
+        return Err("room thermal-mass shares must add up to more than zero".to_string());
     }
     if !heating_total.is_finite() || heating_total <= 0.0 {
         return Err("at least one room needs a radiator share above zero".to_string());
@@ -1661,6 +1800,7 @@ pub fn normalise_room_shares(shares: &[RoomShare]) -> Result<Vec<RoomShare>, Str
         .iter()
         .map(|r| RoomShare {
             house_share: r.house_share / house_total,
+            thermal_mass_share: r.thermal_mass_share / c_total,
             heating_share: r.heating_share / heating_total,
             ..r.clone()
         })
@@ -1704,9 +1844,15 @@ pub fn room_shares_from_settings(line: &str) -> Option<Vec<RoomShare>> {
         if fields.len() != 5 {
             return None;
         }
+        let house_share: f64 = fields[1].trim().parse().ok()?;
         shares.push(RoomShare {
             name: fields[0].trim().to_string(),
-            house_share: fields[1].trim().parse().ok()?,
+            house_share,
+            // Thermal-mass share rides in its own settings line
+            // (slice 15, `room_c_shares=`); until that line is
+            // applied it follows the heat-loss share, exactly as
+            // every pre-slice-15 build split the house.
+            thermal_mass_share: house_share,
             heating_share: fields[2].trim().parse().ok()?,
             internal_gain_w: fields[3].trim().parse().ok()?,
             setpoint_c: if fields[4].trim().is_empty() {
@@ -1717,6 +1863,39 @@ pub fn room_shares_from_settings(line: &str) -> Option<Vec<RoomShare>> {
         });
     }
     normalise_room_shares(&shares).ok()
+}
+
+/// Settings-file encoding of the assumed thermal-mass shares
+/// (slice 15), one line: comma-separated shares in `room_shares`
+/// room order. Its own line, like couplings (slice 10), so older
+/// builds ignore it and keep splitting thermal mass by heat-loss
+/// share, and pre-slice-15 files (no line) behave exactly as before.
+pub fn room_c_shares_to_settings(shares: &[RoomShare]) -> String {
+    shares
+        .iter()
+        .map(|r| format!("{:.4}", r.thermal_mass_share))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Apply a `room_c_shares=` settings line to a parsed room split.
+/// `None` on anything unusable (wrong count, non-positive, not a
+/// number) — the caller keeps thermal mass following heat-loss
+/// share, so a corrupt line never blocks loading the profile.
+/// Shares are renormalised, so rounding cannot break sum-to-1.
+pub fn room_c_shares_from_settings(line: &str, shares: &[RoomShare]) -> Option<Vec<RoomShare>> {
+    let values: Vec<f64> = line
+        .split(',')
+        .map(|v| v.trim().parse::<f64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if values.len() != shares.len() {
+        return None;
+    }
+    let mut out = shares.to_vec();
+    for (room, value) in out.iter_mut().zip(values) {
+        room.thermal_mass_share = value;
+    }
+    normalise_room_shares(&out).ok()
 }
 
 /// The sample multi-room scenario as JSON (slice 9a): the assumed room
@@ -2163,6 +2342,13 @@ pub struct AdvisoryOutlook {
     pub saving_pct: f64,
     pub uncertainty_pct: f64,
     pub uncertainty_label: String,
+    /// Per-room time constants under the profile's assumed split
+    /// (slice 16), so advisory/suggestion surfaces can name how
+    /// fast each room cools. The outlook itself stays whole-house:
+    /// the split preserves UA/C totals, so separated thermal-mass
+    /// shares do not change these 7-day figures — the rooms view
+    /// and cold-room suggestion are where they bite.
+    pub room_time_constants: Vec<RoomTimeConstant>,
     pub assumptions: Vec<String>,
     pub notes: Vec<String>,
 }
@@ -2268,6 +2454,34 @@ pub fn advisory_outlook_with_learning(
             effective(dumb_unit, dumb_fuel)
         ));
     }
+    // Slice 16: say plainly what separated thermal-mass shares do
+    // and do not change. This outlook is whole-house and the split
+    // preserves UA/C totals, so it is identical tied or separated;
+    // the rooms forecast and cold-room suggestion run the split and
+    // do move. Naming the fastest/slowest room stops a typed
+    // slice-15 fit looking like it did nothing.
+    let room_taus = room_time_constants(model, &profile.rooms);
+    if room_taus.iter().any(|t| t.separated()) {
+        let mut with_tau: Vec<&RoomTimeConstant> =
+            room_taus.iter().filter(|t| t.tau_hours.is_some()).collect();
+        with_tau.sort_by(|a, b| {
+            a.tau_hours
+                .unwrap()
+                .partial_cmp(&b.tau_hours.unwrap())
+                .unwrap()
+        });
+        if let (Some(fastest), Some(slowest)) = (with_tau.first(), with_tau.last()) {
+            notes.push(format!(
+                "Room thermal-mass shares differ from heat-loss shares (assumed split, not measured): {} cools fastest (~{:.0} h time constant), {} slowest (~{:.0} h), whole house ~{:.0} h. This 7-day advisory is whole-house and the split preserves its totals, so these figures do not change with the room split; the rooms view and cold-room suggestion use the separated shares. Whole-house uncertainty ±{:.0}% applies; room-share uncertainty is not included in that figure.",
+                fastest.name,
+                fastest.tau_hours.unwrap(),
+                slowest.name,
+                slowest.tau_hours.unwrap(),
+                model.tau_hours(),
+                learning.uncertainty_pct
+            ));
+        }
+    }
     AdvisoryOutlook {
         days,
         advisory_fuel_kwh: advisory_fuel,
@@ -2284,6 +2498,7 @@ pub fn advisory_outlook_with_learning(
         saving_pct,
         uncertainty_pct: learning.uncertainty_pct,
         uncertainty_label: learning.label,
+        room_time_constants: room_taus,
         assumptions: vec![
             format!(
                 "Comfort {:.1} °C wanted 07:00–09:00 and 16:00–22:30; night floor {:.1} °C, daytime away floor {:.1} °C{}.",
@@ -4819,8 +5034,9 @@ pub struct RoomFitAssessment {
 }
 
 /// One room's slice-13 joint share fit: house share (the share of
-/// whole-house heat loss UA and thermal mass C together, exactly as
-/// the dashboard room split types it), radiator share and internal
+/// whole-house heat loss UA, as typed on the dashboard; thermal mass
+/// follows it unless the slice-15 fit separates the two), radiator
+/// share and internal
 /// gains, fitted jointly with every other room so the shares sum to
 /// 100% and the whole-house UA/C totals are preserved. Intervals are
 /// approximate (Jacobian covariance at the fit, floored — see
@@ -4949,6 +5165,75 @@ impl RoomCouplingFitReport {
     }
 }
 
+/// One room's slice-15 separated heat-loss / thermal-mass shares,
+/// fitted jointly with radiator share, gains, whole-house scales and
+/// (where earned) coupling — never on their own: a heavy room and a
+/// leaky room can look alike over a steady week, and only warm-up /
+/// cool-down dynamics separate them. Time constants (C/UA, hours)
+/// ride along because that is what the separation means in plain
+/// English: how slowly the room warms and cools. Suggested, never
+/// applied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomUaCFitRoom {
+    pub name: String,
+    pub assumed_ua_share: f64,
+    pub ua_share: f64,
+    pub ua_share_interval: (f64, f64),
+    pub assumed_c_share: f64,
+    pub c_share: f64,
+    pub c_share_interval: (f64, f64),
+    /// Fitted room time constant C/UA, hours (whole-house totals at
+    /// their fitted scales; coupling excluded, so it is the room's
+    /// own warm/cool speed against outside, not the coupled house's).
+    pub time_constant_hours: f64,
+    pub assumed_time_constant_hours: f64,
+}
+
+/// The slice-15 heat-loss-vs-thermal-mass separation outcome.
+/// `fitted` is `Some` only when the joint fit with thermal-mass
+/// shares freed passed every slice-13 gate plus the separation
+/// gates: a longer, dynamically richer series (warm-ups and
+/// cool-downs, not just steady heating), each thermal-mass share
+/// pinned by its standard error, no value at its correction bound,
+/// thermal-mass parameters not near-perfectly correlated with the
+/// rest, different optimiser starts agreeing, a material separation
+/// from the heat-loss shares, and a material simulated-RMSE
+/// improvement over the best simpler fit (slices 13/14, where
+/// thermal mass followed heat loss). Otherwise `reasons` says why
+/// not and thermal mass stays following heat-loss share (the
+/// slice-13/14 result stands on its own terms).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomUaCFitReport {
+    pub fitted: Option<Vec<RoomUaCFitRoom>>,
+    pub reasons: Vec<String>,
+    /// Compared half-hours across all rooms.
+    pub compared_points: usize,
+    pub residual_rmse_c: Option<f64>,
+    /// Simulated RMSE of the best simpler earned fit (thermal mass
+    /// following heat loss) — the baseline separation had to beat
+    /// materially.
+    pub baseline_rmse_c: Option<f64>,
+    /// Largest absolute correlation between a thermal-mass-share
+    /// parameter and any other fitted parameter.
+    pub max_parameter_correlation: Option<f64>,
+}
+
+impl RoomUaCFitReport {
+    pub fn not_fitted(reasons: Vec<String>) -> RoomUaCFitReport {
+        RoomUaCFitReport {
+            fitted: None,
+            reasons,
+            compared_points: 0,
+            residual_rmse_c: None,
+            baseline_rmse_c: None,
+            max_parameter_correlation: None,
+        }
+    }
+    pub fn is_fitted(&self) -> bool {
+        self.fitted.is_some()
+    }
+}
+
 /// The whole fit/report outcome, with plain-English summary lines.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoomSeriesReport {
@@ -4961,6 +5246,11 @@ pub struct RoomSeriesReport {
     /// Slice-14 internal-wall coupling fit (gated harder still; see
     /// `RoomCouplingFitReport`).
     pub coupling_fit: RoomCouplingFitReport,
+    /// Slice-15 heat-loss-vs-thermal-mass share separation (gated
+    /// harder still; see `RoomUaCFitReport`). When earned, the
+    /// shares/gains in `share_fit` are from that same joint fit and
+    /// its house share is the heat-loss share only.
+    pub ua_c_fit: RoomUaCFitReport,
     pub context_points: usize,
     pub context_span_days: f64,
     pub notes: Vec<String>,
@@ -5029,7 +5319,7 @@ impl RoomSeriesReport {
         match &sf.fitted {
             Some(rooms) => {
                 lines.push(format!(
-                    "Joint radiator/house-share fit: fitted from {} compared half-hours across all rooms (simulated RMSE {:.2} °C vs {:.2} °C on the assumed split{}). House share splits whole-house heat loss and thermal mass together, as typed on the dashboard; {}.{} Suggested only — nothing applied:",
+                    "Joint radiator/house-share fit: fitted from {} compared half-hours across all rooms (simulated RMSE {:.2} °C vs {:.2} °C on the assumed split{}). {}; {}.{} Suggested only — nothing applied:",
                     sf.compared_points,
                     sf.residual_rmse_c.unwrap_or(f64::NAN),
                     sf.assumed_rmse_c.unwrap_or(f64::NAN),
@@ -5038,7 +5328,14 @@ impl RoomSeriesReport {
                             "; strongest parameter correlation {c:.3}, so shares and gains still trade off somewhat — intervals below are the honest width"
                         ))
                         .unwrap_or_default(),
-                    if self.coupling_fit.is_fitted() {
+                    if self.ua_c_fit.is_fitted() {
+                        "house share here is the heat-loss share only — thermal-mass share was fitted separately (below)"
+                    } else {
+                        "house share splits whole-house heat loss and thermal mass together, as typed on the dashboard"
+                    },
+                    if self.coupling_fit.is_fitted() && self.ua_c_fit.is_fitted() {
+                        "internal-wall coupling was fitted in the earlier joint fit (below) and held at those values here — re-check it after typing these shares in"
+                    } else if self.coupling_fit.is_fitted() {
                         "internal-wall coupling was fitted jointly with these shares (below)"
                     } else {
                         "internal-wall coupling stays assumed (not fitted — see the coupling fit below)"
@@ -5133,6 +5430,62 @@ impl RoomSeriesReport {
                         cf.reasons.join("; "),
                         if sf.is_fitted() {
                             " (the share fit above held it at the assumed values)"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+            }
+        }
+        // Slice 15: heat-loss-vs-thermal-mass separation, fitted or
+        // refused. Refusal is reported, never silent: thermal mass
+        // following heat-loss share is an assumption, and the user
+        // should know this series did not earn separating them.
+        let uf = &self.ua_c_fit;
+        match &uf.fitted {
+            Some(rooms) => {
+                lines.push(format!(
+                    "Heat-loss vs thermal-mass fit: fitted jointly with the shares/gains above from {} compared half-hours (simulated RMSE {:.2} °C vs {:.2} °C for the best fit with thermal mass following heat-loss share{}). A room with more thermal mass than its heat-loss share warms and cools more slowly (longer time constant). Suggested only — nothing applied:",
+                    uf.compared_points,
+                    uf.residual_rmse_c.unwrap_or(f64::NAN),
+                    uf.baseline_rmse_c.unwrap_or(f64::NAN),
+                    uf.max_parameter_correlation
+                        .map(|c| format!(
+                            "; strongest thermal-mass parameter correlation {c:.3} — intervals below are the honest width"
+                        ))
+                        .unwrap_or_default()
+                ));
+                for r in rooms {
+                    lines.push(format!(
+                        "  {}: heat-loss share {:.0}% (assumed {:.0}%, approx. interval {:.0}–{:.0}%), thermal-mass share {:.0}% (assumed {:.0}%, interval {:.0}–{:.0}%); time constant about {:.0} h (assumed {:.0} h).",
+                        r.name,
+                        r.ua_share * 100.0,
+                        r.assumed_ua_share * 100.0,
+                        r.ua_share_interval.0 * 100.0,
+                        r.ua_share_interval.1 * 100.0,
+                        r.c_share * 100.0,
+                        r.assumed_c_share * 100.0,
+                        r.c_share_interval.0 * 100.0,
+                        r.c_share_interval.1 * 100.0,
+                        r.time_constant_hours,
+                        r.assumed_time_constant_hours
+                    ));
+                }
+                for held in &uf.reasons {
+                    lines.push(format!("  Note: {held}."));
+                }
+                lines.push(
+                    "  If those look plausible, type the heat-loss and thermal-mass percentages into the dashboard rooms card yourself (with the radiator shares/gains above — they were fitted together); then re-check. The whole-house model remains the default for advice and alerts."
+                        .to_string(),
+                );
+            }
+            None => {
+                if !uf.reasons.is_empty() {
+                    lines.push(format!(
+                        "Heat-loss vs thermal-mass fit: not identifiable from this series — {}. Thermal mass stays following each room's heat-loss share{}; typing separate thermal-mass percentages the data cannot separate from heat-loss share, radiator share and gains would be a guess dressed as a measurement.",
+                        uf.reasons.join("; "),
+                        if sf.is_fitted() {
+                            " (the share fit above held them together)"
                         } else {
                             ""
                         }
@@ -5436,9 +5789,10 @@ fn invert_gram(gram: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
 /// remainder), whole-house UA/C scale factors fitted jointly
 /// (bounded, reported, never applied — totals a few percent off
 /// otherwise drive the shares wild). House share moves UA and C
-/// together, exactly as the dashboard types it — separating a
-/// room's UA share from its C share would need richer series still
-/// and is not attempted.
+/// together in this mode, exactly as the dashboard types it by
+/// default (where the assumed split already separates them, each
+/// room's assumed heaviness ratio C-share/UA-share is preserved as
+/// its UA share moves, so slice-15 typed values are not undone).
 ///
 /// Slice 14 extends the same joint fit with internal-wall coupling
 /// conductances when `fit_couplings` is set: the existing assumed
@@ -5460,10 +5814,38 @@ fn invert_gram(gram: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
 /// near-perfectly correlated with shares/gains, at least one
 /// conductance moves materially (≥10 W/K), and freeing coupling
 /// materially improves the simulated RMSE over the slice-13 fit
-/// that held it assumed (`share_only_rmse_c`). Otherwise the
+/// that held it assumed (`baseline_rmse_c`). Otherwise the
 /// coupling report refuses with reasons and the caller falls back
 /// to the slice-13 share fit — a coupling the data cannot separate
 /// must not contaminate the shares either.
+///
+/// Slice 15 extends the same joint fit again when `separate_c` is
+/// set: thermal-mass (C) shares are freed from heat-loss (UA)
+/// shares, each summing to 1, bounded ±15 points from assumed like
+/// every other share. This is the weakest separation yet — at
+/// steady state C is invisible, so only warm-up/cool-down dynamics
+/// identify it, and a heavy room, a leaky room and a big radiator
+/// all bend the same trajectory. Gates on top of slices 13/14: at
+/// least 14 days and 500 compared half-hours per room, outside
+/// varied at least 6 °C, real heating on/off transitions with
+/// substantial time both heating and off (dynamics, not steady
+/// state), room temperatures varied at least 3 °C, thermal-mass
+/// share standard errors at most 2 points, correlation at most
+/// 0.999, no value at its correction bound, deterministic
+/// multi-start agreement, a material separation (a thermal-mass
+/// share at least 5 points from both its assumed value and its
+/// heat-loss share), and a material RMSE improvement over the best
+/// simpler fit. Coupling is held fixed in this fit (at the assumed
+/// values, or at the slice-14 fitted values where those were
+/// earned — the caller substitutes them into the model), exactly as
+/// slice 13 held it: freeing coupling conductances alongside
+/// thermal-mass shares is not identifiable in practice (found live
+/// on the synthetic fixture — parameter correlation 0.9997 even at
+/// 56 days, because a room's time constant trades directly against
+/// the conductance to its neighbours), so the two weakest
+/// separations are earned one at a time and re-checked after typing.
+/// Otherwise the UA/C report refuses with reasons and the caller
+/// falls back to the simpler earned fit.
 ///
 /// Why the gates are strict: under a thermostat, house share,
 /// radiator share and gains trade off strongly (a bigger radiator
@@ -5486,8 +5868,13 @@ fn fit_room_joint(
     context_span_days: f64,
     t_out_range: f64,
     fit_couplings: bool,
-    share_only_rmse_c: Option<f64>,
-) -> (RoomShareFitReport, RoomCouplingFitReport) {
+    separate_c: bool,
+    baseline_rmse_c: Option<f64>,
+) -> (
+    RoomShareFitReport,
+    RoomCouplingFitReport,
+    RoomUaCFitReport,
+) {
     let n = model.rooms.len();
     let compared_points: usize = assumed_residuals.iter().map(|r| r.len()).sum();
     let assumed_rmse_c = {
@@ -5515,10 +5902,18 @@ fn fit_room_joint(
             },
             RoomCouplingFitReport {
                 fitted: None,
-                reasons,
+                reasons: reasons.clone(),
                 compared_points,
                 residual_rmse_c: None,
-                share_only_rmse_c,
+                share_only_rmse_c: baseline_rmse_c,
+                max_parameter_correlation: None,
+            },
+            RoomUaCFitReport {
+                fitted: None,
+                reasons: if separate_c { reasons } else { Vec::new() },
+                compared_points,
+                residual_rmse_c: None,
+                baseline_rmse_c,
                 max_parameter_correlation: None,
             },
         )
@@ -5552,6 +5947,33 @@ fn fit_room_joint(
             "outside temperature varied only {t_out_range:.1} °C (need at least 4 °C, or heat-loss share cannot be separated from gains)"
         ));
     }
+    // Slice-15 separation needs dynamics, not just duration: at
+    // steady state thermal mass is invisible, so the series must
+    // contain repeated warm-ups and cool-downs over a longer span
+    // with wider outside swings than a share fit needs.
+    if separate_c {
+        if context_span_days < 14.0 {
+            reasons.push(format!(
+                "context spans {context_span_days:.1} days (need at least 14 to separate heat-loss from thermal-mass share; the joint share fit needs 10)"
+            ));
+        }
+        if t_out_range < 6.0 {
+            reasons.push(format!(
+                "outside temperature varied only {t_out_range:.1} °C (need at least 6 °C to separate heat-loss from thermal-mass share)"
+            ));
+        }
+        let transitions = usable_context
+            .windows(2)
+            .filter(|w| (w[1].2 - w[0].2).abs() >= 1000.0)
+            .count();
+        let heating_off = usable_context.iter().filter(|c| c.2 < 500.0).count();
+        let heating_on = usable_context.iter().filter(|c| c.2 > 3000.0).count();
+        if transitions < 12 || heating_off < 48 || heating_on < 48 {
+            reasons.push(format!(
+                "heating did not cycle enough to show warm-up/cool-down dynamics ({transitions} large heating changes, {heating_off} half-hours effectively off, {heating_on} heating hard; need at least 12 changes and 48 half-hours each way) — at steady heating, thermal mass is invisible and cannot be separated from heat loss"
+            ));
+        }
+    }
     let heating: Vec<f64> = usable_context.iter().map(|c| c.2).collect();
     if !heating.is_empty() {
         let mean = heating.iter().sum::<f64>() / heating.len() as f64;
@@ -5568,9 +5990,15 @@ fn fit_room_joint(
         reasons.push("no outside/heating context to predict from".to_string());
     }
     for (i, room) in model.rooms.iter().enumerate() {
-        if assumed_residuals.get(i).map(|r| r.len()).unwrap_or(0) < 300 {
+        let compared = assumed_residuals.get(i).map(|r| r.len()).unwrap_or(0);
+        if compared < 300 {
             reasons.push(format!(
                 "{} has fewer than 300 compared half-hours (need at least 300 for a joint share fit)",
+                room.name
+            ));
+        } else if separate_c && compared < 500 {
+            reasons.push(format!(
+                "{} has {compared} compared half-hours (need at least 500 to separate heat-loss from thermal-mass share)",
                 room.name
             ));
         }
@@ -5581,6 +6009,12 @@ fn fit_room_joint(
                 if hi - lo < 2.0 {
                     reasons.push(format!(
                         "{} temperature varied only {:.1} °C — too steady to separate its shares",
+                        room.name,
+                        hi - lo
+                    ));
+                } else if separate_c && hi - lo < 3.0 {
+                    reasons.push(format!(
+                        "{} temperature varied only {:.1} °C (need at least 3 °C of swing to separate heat-loss from thermal-mass share)",
                         room.name,
                         hi - lo
                     ));
@@ -5596,19 +6030,12 @@ fn fit_room_joint(
             "the assumed model has no whole-house heat loss/mass or radiator share to split"
                 .to_string(),
         );
-    } else {
-        // House share only means something if the assumed model is a
-        // house-share split (UA and C split the same way).
-        for room in &model.rooms {
-            if (room.ua_w_per_k / ua_total - room.c_j_per_k / c_total).abs() > 0.01 {
-                reasons.push(format!(
-                    "{} heat-loss and thermal-mass shares differ in the assumed model, so a single house share cannot describe it",
-                    room.name
-                ));
-                break;
-            }
-        }
     }
+    // An assumed split that already separates heat-loss from
+    // thermal-mass share (typed slice-15 values) is fittable in
+    // every mode: separate_c frees both, the simpler modes preserve
+    // each room's assumed heaviness ratio as its heat-loss share
+    // moves (see `unpack`).
     // ---- Slice-14 coupling excitation: a pair is only freed when
     // its rooms actually differed, and differed by varying amounts.
     // Coupling heat flow is conductance × temperature difference, so
@@ -5620,7 +6047,7 @@ fn fit_room_joint(
     let mut held_coupling_reasons: Vec<String> = Vec::new();
     let mut coupling_diff_rms: Vec<f64> = vec![0.0; model.couplings.len()];
     if fit_couplings {
-        if model.couplings.is_empty() {
+        if model.couplings.is_empty() && !separate_c {
             reasons.push(
                 "the assumed model has no internal-wall couplings to fit (add coupling values on the dashboard first — fitted values are bounded around the assumed ones)"
                     .to_string(),
@@ -5677,11 +6104,18 @@ fn fit_room_joint(
             // look precise. So one unexcited pair refuses the whole
             // coupling suggestion (the slice-13 share fit, which
             // holds every coupling assumed and says so, still
-            // stands on its own terms).
-            reasons.push(format!(
-                "not every pair of rooms differed enough to fit internal-wall coupling: {}",
-                held_coupling_reasons.join("; ")
-            ));
+            // stands on its own terms). In separate_c mode the
+            // separation itself may still proceed with every coupling
+            // held assumed and labelled — the slice-13 precedent —
+            // but no pair is freed.
+            if separate_c {
+                freed_couplings.clear();
+            } else {
+                reasons.push(format!(
+                    "not every pair of rooms differed enough to fit internal-wall coupling: {}",
+                    held_coupling_reasons.join("; ")
+                ));
+            }
         }
     }
     if !reasons.is_empty() {
@@ -5756,10 +6190,12 @@ fn fit_room_joint(
         });
     }
 
-    // Parameters: house shares (n-1), radiator shares (n-1), gains
-    // in units of 100 W (n), whole-house UA and C scale factors, then
-    // (slice 14, only when freed) coupling conductances in units of
-    // 10 W/K, one per freed pair, starting at the assumed values.
+    // Parameters: heat-loss (house) shares (n-1), thermal-mass
+    // shares (n-1, slice 15 separate_c only), radiator shares (n-1),
+    // gains in units of 100 W (n), whole-house UA and C scale
+    // factors, then (slice 14, only when freed) coupling conductances
+    // in units of 10 W/K, one per freed pair, starting at the
+    // assumed values.
     // Last room's shares are the remainder. The scales are fitted
     // jointly (bounded 0.6–1.5) because whole-house totals a few
     // percent off — normal, the meter fit carries ±10% — otherwise
@@ -5772,12 +6208,20 @@ fn fit_room_joint(
         .iter()
         .map(|r| r.ua_w_per_k / ua_total)
         .collect();
+    let assumed_c: Vec<f64> = model
+        .rooms
+        .iter()
+        .map(|r| r.c_j_per_k / c_total)
+        .collect();
     let assumed_radiator: Vec<f64> = model
         .rooms
         .iter()
         .map(|r| r.heating_share / heating_total)
         .collect();
-    let scale_idx = 2 * (n - 1) + n;
+    let c_start = n - 1;
+    let radiator_start = c_start + if separate_c { n - 1 } else { 0 };
+    let gain_start = radiator_start + (n - 1);
+    let scale_idx = gain_start + n;
     let coupling_start = scale_idx + 2;
     // Correction bound per freed coupling: assumed ±max(40 W/K, the
     // assumed value), clipped to the typed 0–500 W/K range. Like the
@@ -5795,16 +6239,41 @@ fn fit_room_joint(
             )
         })
         .collect();
-    let unpack = |p: &[f64]| -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let unpack = |p: &[f64]| -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
         let mut house: Vec<f64> = p[..n - 1].to_vec();
         house.push(1.0 - house.iter().sum::<f64>());
-        let mut radiator: Vec<f64> = p[n - 1..2 * (n - 1)].to_vec();
+        let c_shares: Vec<f64> = if separate_c {
+            let mut c: Vec<f64> = p[c_start..c_start + n - 1].to_vec();
+            c.push(1.0 - c.iter().sum::<f64>());
+            c
+        } else {
+            // Thermal mass follows heat loss, preserving each room's
+            // assumed heaviness ratio (C share / UA share): identical
+            // to the pre-slice-15 tie when the assumed shares are
+            // equal, and it does not undo typed separated values.
+            let raw: Vec<f64> = (0..n)
+                .map(|i| {
+                    if assumed_house[i] > 0.0 {
+                        assumed_c[i] * house[i] / assumed_house[i]
+                    } else {
+                        assumed_c[i]
+                    }
+                })
+                .collect();
+            let total: f64 = raw.iter().sum();
+            if total > 0.0 {
+                raw.iter().map(|v| v / total).collect()
+            } else {
+                raw
+            }
+        };
+        let mut radiator: Vec<f64> = p[radiator_start..radiator_start + n - 1].to_vec();
         radiator.push(1.0 - radiator.iter().sum::<f64>());
-        let gains: Vec<f64> = p[2 * (n - 1)..2 * (n - 1) + n]
+        let gains: Vec<f64> = p[gain_start..gain_start + n]
             .iter()
             .map(|g| g * 100.0)
             .collect();
-        (house, radiator, gains)
+        (house, c_shares, radiator, gains)
     };
     // Bounded corrections, like slice 11's ±500 W: a share moving
     // more than 15 percentage points from the assumed split is not
@@ -5816,11 +6285,15 @@ fn fit_room_joint(
     // while it does so. A fit that wants to move further is refused
     // at the bound below: a bigger assumption is wrong somewhere.
     let feasible = |p: &[f64]| -> bool {
-        let (house, radiator, gains) = unpack(p);
+        let (house, c_shares, radiator, gains) = unpack(p);
         house
             .iter()
             .zip(&assumed_house)
             .all(|(h, assumed)| (0.02..=0.85).contains(h) && (h - assumed).abs() <= 0.15)
+            && c_shares
+                .iter()
+                .zip(&assumed_c)
+                .all(|(c, assumed)| (0.02..=0.85).contains(c) && (c - assumed).abs() <= 0.15)
             && radiator
                 .iter()
                 .zip(&assumed_radiator)
@@ -5847,7 +6320,7 @@ fn fit_room_joint(
         if !feasible(p) {
             return None;
         }
-        let (house, radiator, gains) = unpack(p);
+        let (house, c_shares, radiator, gains) = unpack(p);
         let candidate = MultiRoomModel {
             rooms: model
                 .rooms
@@ -5856,7 +6329,7 @@ fn fit_room_joint(
                 .map(|(i, room)| Room {
                     name: room.name.clone(),
                     ua_w_per_k: ua_total * p[scale_idx] * house[i],
-                    c_j_per_k: c_total * p[scale_idx + 1] * house[i],
+                    c_j_per_k: c_total * p[scale_idx + 1] * c_shares[i],
                     heating_share: radiator[i],
                     internal_gain_w: gains[i],
                     setpoint_c: room.setpoint_c,
@@ -5920,7 +6393,7 @@ fn fit_room_joint(
     let jacobian_for = |p: &[f64], residuals: &[f64], central: bool| -> Option<Vec<Vec<f64>>> {
         let mut jacobian: Vec<Vec<f64>> = Vec::with_capacity(p.len());
         for i in 0..p.len() {
-            let step = if (2 * (n - 1)..2 * (n - 1) + n).contains(&i) {
+            let step = if (gain_start..gain_start + n).contains(&i) {
                 0.1 // gains: 10 W
             } else if i >= coupling_start {
                 0.2 // coupling: 2 W/K
@@ -5977,6 +6450,9 @@ fn fit_room_joint(
 
     let mut params: Vec<f64> = Vec::new();
     params.extend_from_slice(&assumed_house[..n - 1]);
+    if separate_c {
+        params.extend_from_slice(&assumed_c[..n - 1]);
+    }
     params.extend_from_slice(&assumed_radiator[..n - 1]);
     params.extend(model.rooms.iter().map(|r| r.internal_gain_w / 100.0));
     params.push(1.0); // whole-house UA scale
@@ -5988,7 +6464,7 @@ fn fit_room_joint(
     );
     if !feasible(&params) {
         return refuse(vec![
-            "the assumed split itself sits outside the fittable bounds (house share 2–85%, radiator share 0–85%, gains −500 to 2000 W), so a joint fit around it would not be meaningful"
+            "the assumed split itself sits outside the fittable bounds (heat-loss/thermal-mass share 2–85%, radiator share 0–85%, gains −500 to 2000 W), so a joint fit around it would not be meaningful"
                 .to_string(),
         ]);
     }
@@ -6074,7 +6550,7 @@ fn fit_room_joint(
                     .iter()
                     .enumerate()
                     .map(|(i, d)| {
-                        let limit = if (2 * (n - 1)..2 * (n - 1) + n).contains(&i) {
+                        let limit = if (gain_start..gain_start + n).contains(&i) {
                             2.0
                         } else if i >= coupling_start {
                             3.0
@@ -6112,7 +6588,32 @@ fn fit_room_joint(
         (params, best_sse)
     };
     let mut starts: Vec<Vec<f64>> = vec![params.clone()];
-    if fit_couplings {
+    if separate_c {
+        // Slice-15 multi-start: thermal-mass shares perturbed
+        // heavy/light in alternating rooms (and the inverse), inside
+        // the correction bounds. A single start from thermal mass
+        // following heat loss can stall in the tied valley; starts
+        // converging to different separations that fit almost
+        // equally well is a refusal below, not a choice.
+        for heavy_even in [true, false] {
+            let raw: Vec<f64> = (0..n)
+                .map(|i| {
+                    let heavy = (i % 2 == 0) == heavy_even;
+                    assumed_c[i] * if heavy { 1.6 } else { 0.6 }
+                })
+                .collect();
+            let total: f64 = raw.iter().sum();
+            let perturbed: Vec<f64> = raw.iter().map(|v| v / total).collect();
+            if perturbed.iter().zip(&assumed_c).all(|(c, assumed)| {
+                (0.03..=0.84).contains(c) && (c - assumed).abs() <= 0.14
+            }) {
+                let mut start = params.clone();
+                start[c_start..c_start + n - 1].copy_from_slice(&perturbed[..n - 1]);
+                starts.push(start);
+            }
+        }
+    }
+    if fit_couplings && !freed_couplings.is_empty() {
         for factor in [0.25f64, 1.75] {
             let mut start = params.clone();
             for k in 0..freed_couplings.len() {
@@ -6126,7 +6627,7 @@ fn fit_room_joint(
     let mut runs: Vec<(Vec<f64>, f64)> = starts.into_iter().map(run_lm).collect();
     runs.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     let (mut params, mut best_sse) = runs[0].clone();
-    let dispersion_reason: Option<String> = if fit_couplings {
+    let dispersion_reason: Option<String> = if fit_couplings || separate_c {
         runs.iter().skip(1).find_map(|(other, other_sse)| {
             if *other_sse > best_sse * 1.05 {
                 return None;
@@ -6134,13 +6635,21 @@ fn fit_room_joint(
             let coupling_diff = (0..freed_couplings.len())
                 .map(|k| (other[coupling_start + k] - params[coupling_start + k]).abs() * 10.0)
                 .fold(0.0f64, f64::max);
-            let share_diff = (0..2 * (n - 1))
+            // All share parameters (heat-loss, thermal-mass where
+            // freed, radiator); the last room is the remainder, so a
+            // difference there shows up in the others.
+            let share_diff = (0..gain_start)
                 .map(|i| (other[i] - params[i]).abs())
                 .fold(0.0f64, f64::max);
             if coupling_diff > 20.0 || share_diff > 0.04 {
                 Some(format!(
-                    "different starting points converge to different splits that fit almost equally well (coupling differing by up to {coupling_diff:.0} W/K, shares by up to {:.0} percentage points) — this series cannot separate coupling from shares/gains",
-                    share_diff * 100.0
+                    "different starting points converge to different splits that fit almost equally well (coupling differing by up to {coupling_diff:.0} W/K, shares by up to {:.0} percentage points) — this series cannot separate {} from shares/gains",
+                    share_diff * 100.0,
+                    if separate_c {
+                        "thermal-mass share"
+                    } else {
+                        "coupling"
+                    }
                 ))
             } else {
                 None
@@ -6155,7 +6664,7 @@ fn fit_room_joint(
         loop {
             let mut improved = false;
             for i in 0..params.len() {
-                let step = if (2 * (n - 1)..2 * (n - 1) + n).contains(&i) || i >= coupling_start {
+                let step = if (gain_start..gain_start + n).contains(&i) || i >= coupling_start {
                     1.0 * scale
                 } else {
                     0.04 * scale
@@ -6208,10 +6717,18 @@ fn fit_room_joint(
                 },
                 RoomCouplingFitReport {
                     fitted: None,
-                    reasons,
+                    reasons: reasons.clone(),
                     compared_points: residuals.len(),
                     residual_rmse_c: Some(residual_rmse_c),
-                    share_only_rmse_c,
+                    share_only_rmse_c: baseline_rmse_c,
+                    max_parameter_correlation: None,
+                },
+                RoomUaCFitReport {
+                    fitted: None,
+                    reasons: if separate_c { reasons } else { Vec::new() },
+                    compared_points: residuals.len(),
+                    residual_rmse_c: Some(residual_rmse_c),
+                    baseline_rmse_c,
                     max_parameter_correlation: None,
                 },
             );
@@ -6233,7 +6750,10 @@ fn fit_room_joint(
     let inverse = match invert_gram(&gram) {
         Some(inv) => inv,
         None => {
-            let reasons = vec![if fit_couplings {
+            let reasons = vec![if separate_c {
+                "heat-loss share, thermal-mass share, radiator share and gains are collinear in this series (the fit cannot separate them at all) — more warm-up/cool-down dynamics over a longer, more varied series are what would earn a separation"
+                    .to_string()
+            } else if fit_couplings {
                 "house share, radiator share, gains and coupling are collinear in this series (the fit cannot separate them at all) — more varied heating/outside weather and bigger room-to-room temperature differences are what would earn a coupling fit"
                     .to_string()
             } else {
@@ -6253,10 +6773,18 @@ fn fit_room_joint(
                 },
                 RoomCouplingFitReport {
                     fitted: None,
-                    reasons,
+                    reasons: reasons.clone(),
                     compared_points: residuals.len(),
                     residual_rmse_c: Some(residual_rmse_c),
-                    share_only_rmse_c,
+                    share_only_rmse_c: baseline_rmse_c,
+                    max_parameter_correlation: Some(1.0),
+                },
+                RoomUaCFitReport {
+                    fitted: None,
+                    reasons: if separate_c { reasons } else { Vec::new() },
+                    compared_points: residuals.len(),
+                    residual_rmse_c: Some(residual_rmse_c),
+                    baseline_rmse_c,
                     max_parameter_correlation: Some(1.0),
                 },
             );
@@ -6285,7 +6813,7 @@ fn fit_room_joint(
         .map(|(i, j)| (covariance[i][j] / (covariance[i][i] * covariance[j][j]).sqrt()).abs())
         .fold(0.0f64, f64::max);
 
-    let (house, radiator, gains) = unpack(&params);
+    let (house, c_shares, radiator, gains) = unpack(&params);
     let ua_scale = params[scale_idx];
     let c_scale = params[scale_idx + 1];
     let ua_scale_se = se_of(&[scale_idx], &[1.0]);
@@ -6299,20 +6827,49 @@ fn fit_room_joint(
             }
         })
         .collect();
+    let c_se: Vec<f64> = if separate_c {
+        (0..n)
+            .map(|i| {
+                if i < n - 1 {
+                    se_of(&[c_start + i], &[1.0])
+                } else {
+                    se_of(
+                        &(c_start..c_start + n - 1).collect::<Vec<_>>(),
+                        &vec![-1.0; n - 1],
+                    )
+                }
+            })
+            .collect()
+    } else {
+        vec![0.0; n]
+    };
+    let c_max_correlation = if separate_c {
+        (c_start..c_start + n - 1)
+            .flat_map(|i| (0..p_count).map(move |j| (i, j)))
+            .filter(|(i, j)| {
+                i != j && covariance[*i][*i] > 0.0 && covariance[*j][*j] > 0.0
+            })
+            .map(|(i, j)| {
+                (covariance[i][j] / (covariance[i][i] * covariance[j][j]).sqrt()).abs()
+            })
+            .fold(0.0f64, f64::max)
+    } else {
+        0.0
+    };
     let radiator_se: Vec<f64> = (0..n)
         .map(|i| {
             if i < n - 1 {
-                se_of(&[n - 1 + i], &[1.0])
+                se_of(&[radiator_start + i], &[1.0])
             } else {
                 se_of(
-                    &(n - 1..2 * (n - 1)).collect::<Vec<_>>(),
+                    &(radiator_start..radiator_start + n - 1).collect::<Vec<_>>(),
                     &vec![-1.0; n - 1],
                 )
             }
         })
         .collect();
     let gain_se: Vec<f64> = (0..n)
-        .map(|i| se_of(&[2 * (n - 1) + i], &[1.0]) * 100.0)
+        .map(|i| se_of(&[gain_start + i], &[1.0]) * 100.0)
         .collect();
     let fitted_couplings: Vec<f64> = (0..freed_couplings.len())
         .map(|k| params[coupling_start + k] * 10.0)
@@ -6386,7 +6943,19 @@ fn fit_room_joint(
     }
     // ---- Slice-14 coupling post-fit gates, on top of the above.
     let mut coupling_reasons: Vec<String> = Vec::new();
-    if fit_couplings {
+    if fit_couplings && freed_couplings.is_empty() {
+        // Separate_c mode with unexcited pairs (or no couplings):
+        // coupling was held assumed, and says so.
+        coupling_reasons = if held_coupling_reasons.is_empty() {
+            vec![
+                "the assumed model has no internal-wall couplings to fit (add coupling values on the dashboard first — fitted values are bounded around the assumed ones)"
+                    .to_string(),
+            ]
+        } else {
+            held_coupling_reasons.clone()
+        };
+    }
+    if fit_couplings && !freed_couplings.is_empty() {
         if let Some(reason) = &dispersion_reason {
             coupling_reasons.push(reason.clone());
         }
@@ -6434,7 +7003,7 @@ fn fit_room_joint(
         // material simulated-RMSE improvement over the slice-13 fit
         // that held coupling assumed (or, failing that baseline,
         // over the assumed split itself).
-        if let Some(baseline) = share_only_rmse_c.or(assumed_rmse_c) {
+        if let Some(baseline) = baseline_rmse_c.or(assumed_rmse_c) {
             let required = 0.01f64.max(0.05 * baseline);
             if residual_rmse_c > baseline - required {
                 coupling_reasons.push(format!(
@@ -6443,9 +7012,63 @@ fn fit_room_joint(
             }
         }
     }
+    // ---- Slice-15 separation post-fit gates, on top of the above.
+    let mut ua_c_reasons: Vec<String> = Vec::new();
+    if separate_c {
+        if let Some(reason) = &dispersion_reason {
+            ua_c_reasons.push(reason.clone());
+        }
+        for i in 0..n {
+            if c_se[i] > 0.02 {
+                ua_c_reasons.push(format!(
+                    "{} thermal-mass share is only pinned to about ±{:.0} percentage points (standard error; need ±2 or better) — heat-loss share, thermal-mass share, radiator share and gains trade off too strongly in this series to separate",
+                    model.rooms[i].name,
+                    c_se[i] * 100.0
+                ));
+            }
+            if (c_shares[i] - assumed_c[i]).abs() >= 0.145 {
+                ua_c_reasons.push(format!(
+                    "the fit wants to move {} thermal-mass share to the edge of the allowed correction (±15 points from assumed) — a bigger assumption is likely wrong (whole-house totals, coupling or sensor position), so the separation is not suggested; check those first",
+                    model.rooms[i].name
+                ));
+            }
+        }
+        if c_max_correlation > 0.999 {
+            ua_c_reasons.push(format!(
+                "thermal-mass parameters are almost perfectly correlated with heat-loss/radiator shares or gains ({c_max_correlation:.4}) — the series cannot separate them"
+            ));
+        }
+        let largest_move = (0..n)
+            .map(|i| (c_shares[i] - assumed_c[i]).abs())
+            .fold(0.0f64, f64::max);
+        let largest_separation = (0..n)
+            .map(|i| (c_shares[i] - house[i]).abs())
+            .fold(0.0f64, f64::max);
+        if largest_move < 0.05 || largest_separation < 0.05 {
+            ua_c_reasons.push(format!(
+                "fitted thermal-mass shares stay within {:.0} percentage points of the assumed values and within {:.0} points of the heat-loss shares — this series gives no material evidence to separate them, so thermal mass stays following heat-loss share",
+                largest_move * 100.0,
+                largest_separation * 100.0
+            ));
+        }
+        // Separating thermal mass must earn its extra parameters: a
+        // material simulated-RMSE improvement over the best simpler
+        // fit that tied it to heat-loss share (or, failing that
+        // baseline, over the assumed split itself).
+        if let Some(baseline) = baseline_rmse_c.or(assumed_rmse_c) {
+            let required = 0.01f64.max(0.05 * baseline);
+            if residual_rmse_c > baseline - required {
+                ua_c_reasons.push(format!(
+                    "separating thermal-mass share does not materially improve the simulated fit ({residual_rmse_c:.2} °C RMSE vs {baseline:.2} °C with thermal mass following heat-loss share; need at least {required:.2} °C better) — the tied split already explains the rooms as well as this series can tell"
+                ));
+            }
+        }
+    }
     if !post_reasons.is_empty() {
         let mut all_coupling_reasons = post_reasons.clone();
-        all_coupling_reasons.extend(coupling_reasons);
+        all_coupling_reasons.extend(coupling_reasons.clone());
+        let mut all_ua_c_reasons = post_reasons.clone();
+        all_ua_c_reasons.extend(ua_c_reasons);
         return (
             RoomShareFitReport {
                 fitted: None,
@@ -6462,8 +7085,20 @@ fn fit_room_joint(
                 reasons: all_coupling_reasons,
                 compared_points: residuals.len(),
                 residual_rmse_c: Some(residual_rmse_c),
-                share_only_rmse_c,
+                share_only_rmse_c: baseline_rmse_c,
                 max_parameter_correlation: Some(coupling_max_correlation),
+            },
+            RoomUaCFitReport {
+                fitted: None,
+                reasons: if separate_c {
+                    all_ua_c_reasons
+                } else {
+                    Vec::new()
+                },
+                compared_points: residuals.len(),
+                residual_rmse_c: Some(residual_rmse_c),
+                baseline_rmse_c,
+                max_parameter_correlation: Some(c_max_correlation),
             },
         );
     }
@@ -6499,7 +7134,7 @@ fn fit_room_joint(
     };
     let coupling_report = if !fit_couplings {
         RoomCouplingFitReport::not_fitted(Vec::new())
-    } else if coupling_reasons.is_empty() {
+    } else if coupling_reasons.is_empty() && !freed_couplings.is_empty() {
         RoomCouplingFitReport {
             fitted: Some(
                 freed_couplings
@@ -6528,20 +7163,68 @@ fn fit_room_joint(
             reasons: held_coupling_reasons,
             compared_points: residuals.len(),
             residual_rmse_c: Some(residual_rmse_c),
-            share_only_rmse_c,
+            share_only_rmse_c: baseline_rmse_c,
             max_parameter_correlation: Some(coupling_max_correlation),
         }
     } else {
         RoomCouplingFitReport {
             fitted: None,
-            reasons: coupling_reasons,
+            reasons: coupling_reasons.clone(),
             compared_points: residuals.len(),
             residual_rmse_c: Some(residual_rmse_c),
-            share_only_rmse_c,
+            share_only_rmse_c: baseline_rmse_c,
             max_parameter_correlation: Some(coupling_max_correlation),
         }
     };
-    (share_report, coupling_report)
+    let ua_c_report = if !separate_c {
+        RoomUaCFitReport::not_fitted(Vec::new())
+    } else if ua_c_reasons.is_empty() {
+        RoomUaCFitReport {
+            fitted: Some(
+                (0..n)
+                    .map(|i| RoomUaCFitRoom {
+                        name: model.rooms[i].name.clone(),
+                        assumed_ua_share: assumed_house[i],
+                        ua_share: house[i],
+                        ua_share_interval: interval(house[i], house_se[i], 0.03, 0.0, 1.0),
+                        assumed_c_share: assumed_c[i],
+                        c_share: c_shares[i],
+                        c_share_interval: interval(c_shares[i], c_se[i], 0.03, 0.0, 1.0),
+                        time_constant_hours: (c_total * c_scale * c_shares[i])
+                            / (ua_total * ua_scale * house[i])
+                            / 3600.0,
+                        assumed_time_constant_hours: (c_total * assumed_c[i])
+                            / (ua_total * assumed_house[i])
+                            / 3600.0,
+                    })
+                    .collect(),
+            ),
+            // Coupling held assumed in this fit rides here, named,
+            // even on success.
+            reasons: if fit_couplings && freed_couplings.is_empty() {
+                vec![format!(
+                    "internal-wall coupling was held at the assumed values in this fit: {}",
+                    coupling_reasons.join("; ")
+                )]
+            } else {
+                Vec::new()
+            },
+            compared_points: residuals.len(),
+            residual_rmse_c: Some(residual_rmse_c),
+            baseline_rmse_c,
+            max_parameter_correlation: Some(c_max_correlation),
+        }
+    } else {
+        RoomUaCFitReport {
+            fitted: None,
+            reasons: ua_c_reasons,
+            compared_points: residuals.len(),
+            residual_rmse_c: Some(residual_rmse_c),
+            baseline_rmse_c,
+            max_parameter_correlation: Some(c_max_correlation),
+        }
+    };
+    (share_report, coupling_report, ua_c_report)
 }
 
 /// Assess a per-room import against the assumed multi-room model:
@@ -6883,7 +7566,12 @@ pub fn assess_room_series(
     // them) are only used when every coupling gate passes, otherwise
     // the slice-13 result stands and the coupling refusal reasons
     // ride in the report, never as a silently missing section.
-    let (share_only_fit, _) = fit_room_joint(
+    // Slice 15 re-runs it once more with thermal-mass shares freed
+    // from heat-loss shares (coupling freed alongside only where
+    // every pair earned it); the separated values are only used
+    // when every separation gate passes, otherwise the best simpler
+    // earned fit stands and the refusal reasons ride in the report.
+    let (share_only_fit, _, _) = fit_room_joint(
         model,
         &slots_by_model_room,
         &usable_context,
@@ -6891,6 +7579,7 @@ pub fn assess_room_series(
         &residuals,
         context_span_days,
         t_out_range,
+        false,
         false,
         None,
     );
@@ -6924,7 +7613,7 @@ pub fn assess_room_series(
             },
         )
     } else {
-        let (joint_share_fit, coupling_fit) = fit_room_joint(
+        let (joint_share_fit, coupling_fit, _) = fit_room_joint(
             model,
             &slots_by_model_room,
             &usable_context,
@@ -6933,6 +7622,7 @@ pub fn assess_room_series(
             context_span_days,
             t_out_range,
             true,
+            false,
             share_only_fit.residual_rmse_c,
         );
         if coupling_fit.is_fitted() {
@@ -6941,8 +7631,86 @@ pub fn assess_room_series(
             (share_only_fit, coupling_fit)
         }
     };
+    // Slice 15: separation attempt, unless the best simpler earned
+    // fit already explains the rooms to near the sensor-noise floor
+    // (freeing thermal mass then cannot materially improve it, which
+    // is itself a separation gate — say so without another joint
+    // fit that could only refuse).
+    let best_simpler_rmse = if coupling_fit.is_fitted() {
+        coupling_fit.residual_rmse_c
+    } else {
+        share_fit.residual_rmse_c
+    };
+    let (share_fit, coupling_fit, ua_c_fit) =
+        if best_simpler_rmse.is_some_and(|rmse| rmse <= 0.06)
+            && (share_fit.is_fitted() || coupling_fit.is_fitted())
+        {
+            let rmse = best_simpler_rmse.unwrap_or(f64::NAN);
+            (
+                share_fit,
+                coupling_fit,
+                RoomUaCFitReport {
+                    fitted: None,
+                    reasons: vec![format!(
+                        "the simpler fit with thermal mass following heat-loss share already simulates to {rmse:.2} °C RMSE, so separating them cannot materially improve it — this series gives no evidence to move thermal-mass shares from the heat-loss shares"
+                    )],
+                    compared_points: 0,
+                    residual_rmse_c: None,
+                    baseline_rmse_c: Some(rmse),
+                    max_parameter_correlation: None,
+                },
+            )
+        } else {
+            // Coupling held fixed in the separation fit (freeing it
+            // alongside thermal mass is not identifiable — see
+            // `fit_room_joint`): at the slice-14 fitted values where
+            // those were earned, else at the assumed values.
+            let mut ua_c_model = model.clone();
+            if let Some(pairs) = &coupling_fit.fitted {
+                for coupling in &mut ua_c_model.couplings {
+                    if let Some(pair) = pairs.iter().find(|pair| {
+                        pair.a_name == model.rooms[coupling.a].name
+                            && pair.b_name == model.rooms[coupling.b].name
+                    }) {
+                        coupling.conductance_w_per_k = pair.conductance_w_per_k;
+                    }
+                }
+            }
+            let coupling_was_fitted = coupling_fit.is_fitted();
+            let (joint_share_fit, _joint_coupling_fit, mut ua_c_fit) = fit_room_joint(
+                &ua_c_model,
+                &slots_by_model_room,
+                &usable_context,
+                &fittable,
+                &residuals,
+                context_span_days,
+                t_out_range,
+                false,
+                true,
+                best_simpler_rmse,
+            );
+            if ua_c_fit.is_fitted() {
+                ua_c_fit.reasons.push(if coupling_was_fitted {
+                    "internal-wall coupling was held at the values fitted in the coupling fit above during this fit — re-check coupling after typing the separated shares in"
+                        .to_string()
+                } else {
+                    "internal-wall coupling was held at the assumed values during this fit"
+                        .to_string()
+                });
+                // Separated values earned: shares/gains from this
+                // same joint fit; the coupling report stands as it
+                // was (fitted earlier or assumed), to be re-checked
+                // after the separated shares are typed in.
+                (joint_share_fit, coupling_fit, ua_c_fit)
+            } else {
+                (share_fit, coupling_fit, ua_c_fit)
+            }
+        };
     if share_fit.is_fitted() {
-        notes.push(if coupling_fit.is_fitted() {
+        notes.push(if ua_c_fit.is_fitted() {
+            "Share/thermal-mass-fit intervals are statistical only (Jacobian covariance at the fit, floored at ±3 percentage points / ±50 W; sensor offset and whole-house error are not in them). Whole-house totals were allowed to scale in the fit and are reported as a diagnostic only — on a prior-only model that scale mostly says the prior was off. Heat-loss shares, thermal-mass shares, radiator shares and gains were fitted together, so type them in together or not at all."
+                .to_string()
+        } else if coupling_fit.is_fitted() {
             "Share/coupling-fit intervals are statistical only (Jacobian covariance at the fit, floored at ±3 percentage points / ±50 W / ±10 W/K; sensor offset and whole-house error are not in them). Whole-house totals were allowed to scale in the fit and are reported as a diagnostic only — on a prior-only model that scale mostly says the prior was off. Shares, gains and coupling were fitted together, so type them in together or not at all."
                 .to_string()
         } else {
@@ -6955,6 +7723,7 @@ pub fn assess_room_series(
         rooms: assessments,
         share_fit,
         coupling_fit,
+        ua_c_fit,
         context_points: usable_context.len(),
         context_span_days,
         notes,
@@ -7067,6 +7836,7 @@ pub fn synthetic_room_share_series_csv(days: usize) -> String {
         .map(|(name, house, radiator, gain)| RoomShare {
             name: name.clone(),
             house_share: *house,
+            thermal_mass_share: *house,
             heating_share: *radiator,
             internal_gain_w: *gain,
             setpoint_c: None,
@@ -7077,20 +7847,37 @@ pub fn synthetic_room_share_series_csv(days: usize) -> String {
     synthetic_varied_heating_series_csv(
         &model,
         days,
-        false,
+        SyntheticExcitation::Share,
         "# BuildingManager synthetic per-room share export - not a real house.\n# Known truth: house shares 28/30/24/18%, radiator shares 30/28/26/16%, gains 100/250/20/80 W (front/kitchen/bedroom 1/bedroom 2), vs assumed 34/22/22/22%, 38/18/22/22%, 60/120/20/20 W. Heating varied in blocks so shares are identifiable.\ntimestamp_utc,room,temp_c,t_out_c,heating_w\n",
     )
 }
 
-/// Shared generator for the slice-13/14 synthetic exports: varied
-/// 6-hour heating blocks (off / low / high, two mostly-off days),
-/// synthetic outside weather, ±0.05 °C sensor noise, context columns
-/// included. The variation is what makes shares, gains and coupling
-/// separately identifiable; thermostat feedback would not.
+/// How a synthetic export excites the house. Each fit needs its own
+/// dynamics; steadier series are refused by the gates, as they
+/// should be.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SyntheticExcitation {
+    /// Slice 13: varied 6-hour heating blocks, two mostly-off days.
+    Share,
+    /// Slice 14: 72-hour blocks, wide outside swings, rooms driven
+    /// apart so coupling carries a separable signal.
+    Coupling,
+    /// Slice 15: 24-hour heating blocks (hard heating, then off,
+    /// then low…) with wide outside swings, so rooms repeatedly warm
+    /// up and cool down — the dynamics thermal mass shows in. At
+    /// steady state thermal mass is invisible.
+    ThermalMass,
+}
+
+/// Shared generator for the slice-13/14/15 synthetic exports: varied
+/// heating blocks, synthetic outside weather, ±0.05 °C sensor noise,
+/// context columns included. The variation is what makes shares,
+/// gains, coupling and thermal mass separately identifiable;
+/// thermostat feedback would not.
 fn synthetic_varied_heating_series_csv(
     model: &MultiRoomModel,
     days: usize,
-    rich_coupling_excitation: bool,
+    excitation: SyntheticExcitation,
     header: &str,
 ) -> String {
     const LEVELS_W: [f64; 12] = [
@@ -7108,31 +7895,44 @@ fn synthetic_varied_heating_series_csv(
         // so room differences rise and decay through the internal
         // walls in distinguishable ways. Without it the gates
         // correctly refuse coupling as inseparable from shares.
-        let t_out = if rich_coupling_excitation {
+        let t_out = if excitation != SyntheticExcitation::Share {
             4.0 + 5.0 * (hour * std::f64::consts::TAU / (24.0 * 5.0)).sin()
                 + 2.0 * ((hour - 9.0) * std::f64::consts::TAU / 24.0).sin()
         } else {
             synthetic_weather(hour).0
         };
         let day = i / 48;
-        let mut heating_w = if !rich_coupling_excitation && (day == 5 || day == 11) {
-            if i % 48 < 36 {
-                0.0
-            } else {
-                7000.0
+        let mut heating_w = match excitation {
+            SyntheticExcitation::Share if day == 5 || day == 11 => {
+                if i % 48 < 36 {
+                    0.0
+                } else {
+                    7000.0
+                }
             }
-        } else if rich_coupling_excitation {
-            // 72-hour blocks: rooms approach each level's steady
-            // state (where coupling, UA share and radiator share
-            // separate) and then decay through the internal walls
-            // when heating stops. 12-hour blocks never get near
-            // either regime and coupling stays inseparable.
-            const RICH_LEVELS_W: [f64; 10] = [
-                9000.0, 0.0, 3000.0, 6500.0, 1500.0, 8000.0, 0.0, 4500.0, 2500.0, 7000.0,
-            ];
-            RICH_LEVELS_W[(i / (48 * 3)) % RICH_LEVELS_W.len()]
-        } else {
-            LEVELS_W[(i / 12) % LEVELS_W.len()]
+            SyntheticExcitation::Coupling => {
+                // 72-hour blocks: rooms approach each level's steady
+                // state (where coupling, UA share and radiator share
+                // separate) and then decay through the internal walls
+                // when heating stops. 12-hour blocks never get near
+                // either regime and coupling stays inseparable.
+                const RICH_LEVELS_W: [f64; 10] = [
+                    9000.0, 0.0, 3000.0, 6500.0, 1500.0, 8000.0, 0.0, 4500.0, 2500.0, 7000.0,
+                ];
+                RICH_LEVELS_W[(i / (48 * 3)) % RICH_LEVELS_W.len()]
+            }
+            SyntheticExcitation::ThermalMass => {
+                // 24-hour blocks: a day heating hard, a day off, a
+                // day low… Rooms warm and cool through most of
+                // their time constant each block, so a heavy room's
+                // slower swing separates from a leaky room's bigger
+                // steady-state drop.
+                const MASS_LEVELS_W: [f64; 10] = [
+                    9000.0, 0.0, 3000.0, 6500.0, 0.0, 8000.0, 1500.0, 0.0, 4500.0, 7000.0,
+                ];
+                MASS_LEVELS_W[(i / 48) % MASS_LEVELS_W.len()]
+            }
+            SyntheticExcitation::Share => LEVELS_W[(i / 12) % LEVELS_W.len()],
         };
         // Keep the synthetic house in a plausible band.
         if temps[0] > 24.0 {
@@ -7211,6 +8011,7 @@ pub fn synthetic_room_coupling_series_csv(days: usize) -> String {
         RoomShare {
             name: "Front room".to_string(),
             house_share: 0.32,
+            thermal_mass_share: 0.32,
             heating_share: 0.48,
             internal_gain_w: 150.0,
             setpoint_c: None,
@@ -7218,6 +8019,7 @@ pub fn synthetic_room_coupling_series_csv(days: usize) -> String {
         RoomShare {
             name: "Kitchen".to_string(),
             house_share: 0.24,
+            thermal_mass_share: 0.24,
             heating_share: 0.18,
             internal_gain_w: 150.0,
             setpoint_c: None,
@@ -7225,6 +8027,7 @@ pub fn synthetic_room_coupling_series_csv(days: usize) -> String {
         RoomShare {
             name: "Bedroom 1".to_string(),
             house_share: 0.23,
+            thermal_mass_share: 0.23,
             heating_share: 0.18,
             internal_gain_w: 0.0,
             setpoint_c: None,
@@ -7232,6 +8035,7 @@ pub fn synthetic_room_coupling_series_csv(days: usize) -> String {
         RoomShare {
             name: "Bedroom 2".to_string(),
             house_share: 0.21,
+            thermal_mass_share: 0.21,
             heating_share: 0.16,
             internal_gain_w: 0.0,
             setpoint_c: None,
@@ -7249,7 +8053,7 @@ pub fn synthetic_room_coupling_series_csv(days: usize) -> String {
     synthetic_varied_heating_series_csv(
         &model,
         days,
-        true,
+        SyntheticExcitation::Coupling,
         "# BuildingManager synthetic per-room coupling export - not a real house.\n# Known truth: coupling front-kitchen 10, front-bedroom 1 65, front-bedroom 2 5, kitchen-bedroom 1 55, kitchen-bedroom 2 40, bedroom 1-bedroom 2 5 W/K, vs assumed 80/40/40/20/20/30 W/K; house shares 32/24/23/21%, radiator shares 48/18/18/16%, gains 150/150/0/0 W vs assumed 34/22/22/22%, 38/18/22/22%, 60/120/20/20 W. Heating varied in blocks and rooms driven apart so coupling is identifiable.\ntimestamp_utc,room,temp_c,t_out_c,heating_w\n",
     )
 }
@@ -7257,6 +8061,67 @@ pub fn synthetic_room_coupling_series_csv(days: usize) -> String {
 /// The same synthetic coupling export as JSON.
 pub fn synthetic_room_coupling_series_json(days: usize) -> String {
     room_series_csv_to_json(&synthetic_room_coupling_series_csv(days))
+}
+
+/// The known truth behind the slice-15 synthetic thermal-mass
+/// fixture: (room, heat-loss share, thermal-mass share). Heat-loss
+/// shares are the assumed ones (34/22/22/22%); thermal mass is not:
+/// the kitchen is heavy (stone floor/walls — 34% of the house's
+/// thermal mass on 22% of its heat loss, so it warms and cools
+/// slowly) and the front room is light (22% of the mass on 34% of
+/// the heat loss, so it swings fast). Radiator shares, gains and
+/// coupling are the assumed ones, so only the separation explains
+/// the dynamics — a tied house-share fit cannot.
+pub fn synthetic_room_ua_c_truth() -> Vec<(String, f64, f64)> {
+    vec![
+        ("Front room".to_string(), 0.34, 0.22),
+        ("Kitchen".to_string(), 0.22, 0.34),
+        ("Bedroom 1".to_string(), 0.22, 0.26),
+        ("Bedroom 2".to_string(), 0.22, 0.18),
+    ]
+}
+
+/// Synthetic per-room export whose truth separates thermal-mass
+/// share from heat-loss share (see `synthetic_room_ua_c_truth`),
+/// half-hourly for `days`, on the same UA 210 W/K, C 38 MJ/K whole
+/// house with assumed radiator shares, gains and coupling. Heating
+/// runs in 24-hour blocks (hard, off, low…) with wide outside
+/// swings, so rooms repeatedly warm up and cool down: that dynamic
+/// evidence over about four weeks is what makes thermal mass
+/// separately identifiable from heat loss — shorter or steadier
+/// series are refused by the gates, as a real series under steady
+/// thermostat heating is. Clearly synthetic.
+pub fn synthetic_room_ua_c_series_csv(days: usize) -> String {
+    let whole = ThermalModel {
+        ua_w_per_k: 210.0,
+        c_j_per_k: 38.0e6,
+    };
+    let assumed = sample_room_shares();
+    let shares: Vec<RoomShare> = synthetic_room_ua_c_truth()
+        .iter()
+        .zip(&assumed)
+        .map(|((name, ua, c), assumed)| RoomShare {
+            name: name.clone(),
+            house_share: *ua,
+            thermal_mass_share: *c,
+            heating_share: assumed.heating_share,
+            internal_gain_w: assumed.internal_gain_w,
+            setpoint_c: None,
+        })
+        .collect();
+    let model = MultiRoomModel::split_whole_house(&whole, &shares, sample_room_couplings())
+        .expect("truth shares sum to 1");
+    synthetic_varied_heating_series_csv(
+        &model,
+        days,
+        SyntheticExcitation::ThermalMass,
+        "# BuildingManager synthetic per-room thermal-mass export - not a real house.\n# Known truth: heat-loss shares 34/22/22/22%, thermal-mass shares 22/34/26/18% (front/kitchen/bedroom 1/bedroom 2), vs assumed thermal mass following heat loss 34/22/22/22%; radiator shares, gains and coupling as assumed. Heating in 24-hour blocks so warm-up/cool-down dynamics separate thermal mass from heat loss.\ntimestamp_utc,room,temp_c,t_out_c,heating_w\n",
+    )
+}
+
+/// The same synthetic thermal-mass export as JSON.
+pub fn synthetic_room_ua_c_series_json(days: usize) -> String {
+    room_series_csv_to_json(&synthetic_room_ua_c_series_csv(days))
 }
 
 /// The same synthetic per-room export as JSON.
@@ -8751,7 +9616,7 @@ fn json_objects(json: &str) -> Vec<String> {
 pub fn parse_bright_entity_ids(json: &str) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     for o in json_objects(json) {
-        if let Some(id) = json_string_field(&o, "id").or_else(|| json_string_field(&o, "veId")) {
+        if let Some(id) = json_string_field(&o, "veId").or_else(|| json_string_field(&o, "id")) {
             if !ids.contains(&id) {
                 ids.push(id);
             }
@@ -8770,21 +9635,25 @@ pub struct BrightResource {
 /// Resources (meters) from GET /virtualentity/{id}: every object that
 /// carries both an id and a classifier, e.g. gas.consumption.
 pub fn parse_bright_resources(json: &str) -> Vec<BrightResource> {
-    json_objects(json)
-        .iter()
-        // Leaf objects only: the entity wrapper also contains the first
-        // classifier/id pair textually, and must not pose as a resource.
-        .filter(|o| !o[1..].contains('{'))
-        .filter_map(|o| {
-            let classifier = json_string_field(o, "classifier")?;
-            let id = json_string_field(o, "id")?;
-            Some(BrightResource {
-                id,
-                classifier,
-                name: json_string_field(o, "name").unwrap_or_default(),
-            })
-        })
-        .collect()
+    // Real Glowmarkt shape (Bright individual-user doc v1.6, confirmed by
+    // Hildebrand support 19 Dec 2026): resources carry "resourceId", not
+    // "id", and contain nested data-source objects, so leaf-only filtering
+    // and an "id" lookup both miss every meter. The entity wrapper also
+    // contains the first classifier/resourceId pair textually; dedupe by
+    // (id, classifier) absorbs that duplicate.
+    let mut out: Vec<BrightResource> = Vec::new();
+    for o in json_objects(json) {
+        let Some(classifier) = json_string_field(&o, "classifier") else { continue };
+        let Some(id) = json_string_field(&o, "resourceId")
+            .or_else(|| json_string_field(&o, "id")) else { continue };
+        if out.iter().any(|r| r.id == id && r.classifier == classifier) { continue; }
+        out.push(BrightResource {
+            id,
+            classifier,
+            name: json_string_field(&o, "name").unwrap_or_default(),
+        });
+    }
+    out
 }
 
 /// Half-hourly readings from GET /resource/{id}/readings:
@@ -9201,6 +10070,13 @@ pub struct ColdRoomEvidence {
     pub frost_risk: bool,
     pub hours_at_or_below_frost_c: f64,
     pub setpoint_c: Option<f64>,
+    /// Assumed-split time constant (slice 16), from the outlook's
+    /// room time constants; None when unknown/no own heat loss.
+    /// The cold prediction already ran with the separated
+    /// thermal-mass share — this names the rate behind it.
+    pub time_constant_hours: Option<f64>,
+    pub house_share: Option<f64>,
+    pub thermal_mass_share: Option<f64>,
 }
 
 /// One fitted equivalent-gain correction (slice 11), with the room's
@@ -9248,6 +10124,10 @@ pub struct SuggestionInputs {
     /// stricter gates passed. Named in the same suggestion as the
     /// split, because they were fitted together.
     pub room_coupling_fit: Option<RoomCouplingFitReport>,
+    /// A fitted heat-loss-vs-thermal-mass separation (slice 15),
+    /// when its stricter gates passed. Named in the same suggestion
+    /// as the split, because they were fitted together.
+    pub room_ua_c_fit: Option<RoomUaCFitReport>,
     /// A per-room export was supplied and assessed (slice 11).
     pub room_series_present: bool,
     /// First "not enough data" reason when a series exists but no
@@ -9346,6 +10226,21 @@ pub fn suggestion_inputs_from(
                     .iter()
                     .find(|share| share.name == s.name)
                     .and_then(|share| share.setpoint_c),
+                time_constant_hours: outlook
+                    .room_time_constants
+                    .iter()
+                    .find(|t| t.name == s.name)
+                    .and_then(|t| t.tau_hours),
+                house_share: profile
+                    .rooms
+                    .iter()
+                    .find(|share| share.name == s.name)
+                    .map(|share| share.house_share),
+                thermal_mass_share: profile
+                    .rooms
+                    .iter()
+                    .find(|share| share.name == s.name)
+                    .map(|share| share.thermal_mass_share),
             })
             .collect(),
         frost_threshold_c: profile.alerts.frost_threshold_c,
@@ -9355,6 +10250,9 @@ pub fn suggestion_inputs_from(
             .filter(|fit| fit.is_fitted()),
         room_coupling_fit: room_report
             .map(|report| report.coupling_fit.clone())
+            .filter(|fit| fit.is_fitted()),
+        room_ua_c_fit: room_report
+            .map(|report| report.ua_c_fit.clone())
             .filter(|fit| fit.is_fitted()),
         room_series_present: room_report.is_some(),
         room_series_unfitted_reason,
@@ -9431,6 +10329,23 @@ pub fn evaluate_suggestions(
         .filter(|r| r.min_c.is_finite())
         .min_by(|a, b| a.min_c.partial_cmp(&b.min_c).unwrap())
     {
+        // Slice 16: name the cooling rate behind the prediction.
+        // The simulation already used the separated thermal-mass
+        // share; without this the evidence hid why this room, at
+        // this speed. Separated shares are called out explicitly.
+        let tau_clause = match (room.time_constant_hours, room.house_share, room.thermal_mass_share)
+        {
+            (Some(tau), Some(house), Some(mass)) if (mass - house).abs() >= 0.03 => format!(
+                "; its assumed time constant is ~{tau:.0} h (thermal-mass share {:.0}% vs heat-loss share {:.0}%, so it {} than the house average)",
+                mass * 100.0,
+                house * 100.0,
+                if mass > house { "cools slower" } else { "cools faster" }
+            ),
+            (Some(tau), _, _) => {
+                format!("; its assumed time constant is ~{tau:.0} h")
+            }
+            _ => String::new(),
+        };
         if room.frost_risk || room.min_c <= inputs.frost_threshold_c {
             push(
                 SuggestionKind::ColdRoom,
@@ -9441,9 +10356,9 @@ pub fn evaluate_suggestions(
                     room.name, MIN_SETPOINT_C, MIN_SETPOINT_C, MAX_SETPOINT_C
                 ),
                 format!(
-                    "assumed room split predicts {} down to {:.1} °C, at/below your {:.0} °C frost-risk level for {:.0} h in the forecast week; room shares are assumed, not measured",
+                    "assumed room split predicts {} down to {:.1} °C, at/below your {:.0} °C frost-risk level for {:.0} h in the forecast week{}; room shares are assumed, not measured",
                     room.name, room.min_c, inputs.frost_threshold_c,
-                    room.hours_at_or_below_frost_c
+                    room.hours_at_or_below_frost_c, tau_clause
                 ),
                 48.0,
                 Some(MIN_SETPOINT_C),
@@ -9459,12 +10374,13 @@ pub fn evaluate_suggestions(
                     room.name, MIN_SETPOINT_C, MIN_SETPOINT_C, MAX_SETPOINT_C
                 ),
                 format!(
-                    "assumed room split predicts {} down to {:.1} °C in the forecast week{}; room shares are assumed, not measured",
+                    "assumed room split predicts {} down to {:.1} °C in the forecast week{}{}; room shares are assumed, not measured",
                     room.name,
                     room.min_c,
                     room.setpoint_c
                         .map(|sp| format!(" (its reporting setpoint is {sp:.1} °C)"))
-                        .unwrap_or_default()
+                        .unwrap_or_default(),
+                    tau_clause
                 ),
                 48.0,
                 Some(MIN_SETPOINT_C),
@@ -9568,11 +10484,12 @@ pub fn evaluate_suggestions(
     // Joint share split worth typing in (slice 13): only when the
     // identifiability gates passed (the builder only carries a
     // fitted report) and the change is material — a share moving at
-    // least 3 percentage points, gains at least 75 W, or (slice 14)
-    // a coupling moving at least 15 W/K. One suggestion naming every
-    // room's typed values, because shares only mean anything
-    // together (they sum to 100%) and coupling was fitted with them.
-    // It supersedes the equivalent-gain suggestions below.
+    // least 3 percentage points, gains at least 75 W, (slice 14) a
+    // coupling moving at least 15 W/K, or (slice 15) a thermal-mass
+    // share moving at least 3 points from assumed. One suggestion
+    // naming every room's typed values, because shares only mean
+    // anything together (they sum to 100%). It supersedes the
+    // equivalent-gain suggestions below.
     let share_fit_fitted = inputs
         .room_share_fit
         .as_ref()
@@ -9587,7 +10504,17 @@ pub fn evaluate_suggestions(
                 .iter()
                 .any(|p| (p.conductance_w_per_k - p.assumed_w_per_k).abs() >= 15.0)
         });
+        let ua_c_rooms = inputs
+            .room_ua_c_fit
+            .as_ref()
+            .and_then(|fit| fit.fitted.as_ref());
+        let material_ua_c = ua_c_rooms.is_some_and(|rooms| {
+            rooms
+                .iter()
+                .any(|r| (r.c_share - r.assumed_c_share).abs() >= 0.03)
+        });
         let material = material_coupling
+            || material_ua_c
             || rooms.iter().any(|r| {
                 (r.house_share - r.assumed_house_share).abs() >= 0.03
                     || (r.radiator_share - r.assumed_radiator_share).abs() >= 0.03
@@ -9598,9 +10525,15 @@ pub fn evaluate_suggestions(
                 .iter()
                 .map(|r| {
                     format!(
-                        "{} house {:.0}%, radiator {:.0}%, gains {:.0} W{}",
+                        "{} house {:.0}%{}, radiator {:.0}%, gains {:.0} W{}",
                         r.name,
                         r.house_share * 100.0,
+                        // Thermal-mass percentage typed alongside,
+                        // from the same joint fit, where separated.
+                        ua_c_rooms
+                            .and_then(|rooms| rooms.iter().find(|u| u.name == r.name))
+                            .map(|u| format!(", thermal mass {:.0}%", u.c_share * 100.0))
+                            .unwrap_or_default(),
                         r.radiator_share * 100.0,
                         (r.gain_w / 10.0).round() * 10.0,
                         if (0.0..=2000.0).contains(&r.gain_w) {
@@ -9637,10 +10570,21 @@ pub fn evaluate_suggestions(
             push(
                 SuggestionKind::RoomShareCorrection,
                 "room-split",
-                if material_coupling {
-                    "Measured rooms suggest a different room split and coupling".to_string()
-                } else {
-                    "Measured rooms suggest a different room split".to_string()
+                match (material_coupling, material_ua_c) {
+                    (true, true) => {
+                        "Measured rooms suggest a different room split, coupling and thermal mass"
+                            .to_string()
+                    }
+                    (true, false) => {
+                        "Measured rooms suggest a different room split and coupling".to_string()
+                    }
+                    (false, true) => {
+                        "Measured rooms suggest a different room split and thermal mass"
+                            .to_string()
+                    }
+                    (false, false) => {
+                        "Measured rooms suggest a different room split".to_string()
+                    }
                 },
                 format!(
                     "If it looks plausible, type this split into the dashboard rooms card: {}.{} Percentages are rescaled to 100% there, so small rounding is fine. It is suggested, never applied for you; re-check with --check-rooms afterwards.",
@@ -9648,8 +10592,9 @@ pub fn evaluate_suggestions(
                     coupling_typed
                 ),
                 format!(
-                    "joint radiator/house-share/gain{} fit over {} compared half-hours, simulated RMSE {:.2} °C vs {:.2} °C on the assumed split; intervals and identifiability gates are in --check-rooms{}",
+                    "joint radiator/house-share/gain{}{} fit over {} compared half-hours, simulated RMSE {:.2} °C vs {:.2} °C on the assumed split; intervals and identifiability gates are in --check-rooms{}",
                     if material_coupling { "/coupling" } else { "" },
+                    if material_ua_c { "/thermal-mass" } else { "" },
                     fit.compared_points,
                     fit.residual_rmse_c.unwrap_or(f64::NAN),
                     fit.assumed_rmse_c.unwrap_or(f64::NAN),
@@ -10594,12 +11539,12 @@ mod tests {
 
     #[test]
     fn bright_discovery_parses_entities_and_resources() {
-        let entities = r#"[{"id":"ve-1","name":"Home"},{"id":"ve-2","name":"Annex"}]"#;
+        let entities = r#"[{"veId":"ve-1","name":"Home"},{"veId":"ve-2","name":"Annex"}]"#;
         assert_eq!(parse_bright_entity_ids(entities), vec!["ve-1", "ve-2"]);
-        let detail = r#"{"id":"ve-1","resources":[
-            {"id":"r-gas","classifier":"gas.consumption","name":"gas consumption","baseUnit":"kWh"},
-            {"id":"r-gas-cost","classifier":"gas.consumption.cost","name":"gas cost"},
-            {"id":"r-elec","classifier":"electricity.consumption","name":"electricity consumption"}]}"#;
+        let detail = r#"{"veId":"ve-1","resources":[
+            {"resourceId":"r-gas","classifier":"gas.consumption","name":"gas consumption","baseUnit":"kWh","dataSourceResourceTypeInfo":{"unit":"kWh"}},
+            {"resourceId":"r-gas-cost","classifier":"gas.consumption.cost","name":"gas cost"},
+            {"resourceId":"r-elec","classifier":"electricity.consumption","name":"electricity consumption","dataSourceUnitInfo":{"unit":"kWh"}}]}"#;
         let resources = parse_bright_resources(detail);
         assert_eq!(resources.len(), 3);
         assert!(resources
@@ -11489,6 +12434,7 @@ mod tests {
             &[RoomShare {
                 name: "Half".to_string(),
                 house_share: 0.5,
+                thermal_mass_share: 0.5,
                 heating_share: 1.0,
                 internal_gain_w: 0.0,
                 setpoint_c: None,
@@ -11628,6 +12574,7 @@ mod tests {
             RoomShare {
                 name: "Front room".to_string(),
                 house_share: 50.0,
+                thermal_mass_share: 50.0,
                 heating_share: 60.0,
                 internal_gain_w: 80.0,
                 setpoint_c: Some(21.0),
@@ -11635,6 +12582,7 @@ mod tests {
             RoomShare {
                 name: "Kitchen".to_string(),
                 house_share: 30.0,
+                thermal_mass_share: 30.0,
                 heating_share: 25.0,
                 internal_gain_w: 150.0,
                 setpoint_c: Some(20.0),
@@ -11642,6 +12590,7 @@ mod tests {
             RoomShare {
                 name: "Bedroom".to_string(),
                 house_share: 20.0,
+                thermal_mass_share: 20.0,
                 heating_share: 15.0,
                 internal_gain_w: 10.0,
                 setpoint_c: None,
@@ -11688,6 +12637,7 @@ mod tests {
             RoomShare {
                 name: "Big".to_string(),
                 house_share: 70.0,
+                thermal_mass_share: 70.0,
                 heating_share: 10.0,
                 internal_gain_w: 0.0,
                 setpoint_c: None,
@@ -11695,6 +12645,7 @@ mod tests {
             RoomShare {
                 name: "Small".to_string(),
                 house_share: 10.0,
+                thermal_mass_share: 10.0,
                 heating_share: 30.0,
                 internal_gain_w: 0.0,
                 setpoint_c: None,
@@ -11735,6 +12686,7 @@ mod tests {
         let raw = vec![RoomShare {
             name: "Only".to_string(),
             house_share: 50.0,
+            thermal_mass_share: 50.0,
             heating_share: 1.0,
             internal_gain_w: 0.0,
             setpoint_c: None,
@@ -11843,6 +12795,7 @@ mod tests {
             RoomShare {
                 name: "Heated".to_string(),
                 house_share: 0.5,
+                thermal_mass_share: 0.5,
                 heating_share: 1.0,
                 internal_gain_w: 0.0,
                 setpoint_c: Some(20.0),
@@ -11850,6 +12803,7 @@ mod tests {
             RoomShare {
                 name: "Other".to_string(),
                 house_share: 0.5,
+                thermal_mass_share: 0.5,
                 heating_share: 0.0,
                 internal_gain_w: 500.0,
                 setpoint_c: Some(21.0),
@@ -12607,6 +13561,331 @@ not-a-time,Kitchen,18.0,,
         );
     }
 
+    #[test]
+    fn room_ua_c_fit_recovers_known_truth_separation() {
+        // Slice 15: truth separates thermal-mass share from
+        // heat-loss share (heavy kitchen, light front room), heating
+        // in 24-hour blocks so warm-up/cool-down dynamics identify
+        // it. The joint fit must recover both shares, beat the tied
+        // fit materially, and label everything suggested-only.
+        let whole = ThermalModel {
+            ua_w_per_k: 210.0,
+            c_j_per_k: 38.0e6,
+        };
+        let model = MultiRoomModel::sample_house(&whole);
+        let import =
+            parse_room_series_csv(&synthetic_room_ua_c_series_csv(28)).expect("parses");
+        let report = assess_room_series(&import, &model, 12_000.0);
+        let fitted = report.ua_c_fit.fitted.as_ref().unwrap_or_else(|| {
+            panic!(
+                "ua/c separation earned, reasons {:?}",
+                report.ua_c_fit.reasons
+            )
+        });
+        assert_eq!(fitted.len(), 4);
+        let ua_sum: f64 = fitted.iter().map(|r| r.ua_share).sum();
+        let c_sum: f64 = fitted.iter().map(|r| r.c_share).sum();
+        assert!((ua_sum - 1.0).abs() < 1e-9, "ua sum {ua_sum}");
+        assert!((c_sum - 1.0).abs() < 1e-9, "c sum {c_sum}");
+        for (name, ua, c) in synthetic_room_ua_c_truth() {
+            let r = fitted.iter().find(|r| r.name == name).expect("room fitted");
+            assert!(
+                (r.ua_share - ua).abs() <= 0.04,
+                "{name} heat-loss share {:.3} vs truth {ua}",
+                r.ua_share
+            );
+            assert!(
+                (r.c_share - c).abs() <= 0.04,
+                "{name} thermal-mass share {:.3} vs truth {c}",
+                r.c_share
+            );
+            assert!(
+                r.c_share_interval.0 <= c && c <= r.c_share_interval.1,
+                "{name} thermal-mass interval {:?} should cover truth {c}",
+                r.c_share_interval
+            );
+        }
+        // The heavy kitchen's time constant is far longer than the
+        // light front room's — the plain-English meaning.
+        let kitchen = fitted.iter().find(|r| r.name == "Kitchen").unwrap();
+        let front = fitted.iter().find(|r| r.name == "Front room").unwrap();
+        assert!(
+            kitchen.time_constant_hours > front.time_constant_hours * 1.8,
+            "kitchen tau {:.0} h vs front {:.0} h",
+            kitchen.time_constant_hours,
+            front.time_constant_hours
+        );
+        let joint_rmse = report.ua_c_fit.residual_rmse_c.expect("joint rmse");
+        let baseline_rmse = report.ua_c_fit.baseline_rmse_c.expect("baseline rmse");
+        assert!(
+            joint_rmse < baseline_rmse - 0.01,
+            "joint RMSE {joint_rmse:.3} vs tied baseline {baseline_rmse:.3}"
+        );
+        assert!(joint_rmse < 0.15, "joint RMSE {joint_rmse}");
+        // Shares/gains from the same joint fit are the reported ones.
+        assert!(
+            report.share_fit.is_fitted(),
+            "{:?}",
+            report.share_fit.reasons
+        );
+        let lines = report.summary_lines().join("\n");
+        assert!(
+            lines.contains("Heat-loss vs thermal-mass fit: fitted jointly"),
+            "{lines}"
+        );
+        assert!(lines.contains("thermal-mass share"), "{lines}");
+        assert!(lines.contains("nothing applied"), "{lines}");
+        // JSON fixture fits the same way.
+        let import_json =
+            parse_room_series(&synthetic_room_ua_c_series_json(28)).expect("json parses");
+        let report_json = assess_room_series(&import_json, &model, 12_000.0);
+        assert!(
+            report_json.ua_c_fit.is_fitted(),
+            "{:?}",
+            report_json.ua_c_fit.reasons
+        );
+    }
+
+    #[test]
+    fn room_ua_c_fit_refuses_sparse_and_unneeded() {
+        let whole = ThermalModel {
+            ua_w_per_k: 210.0,
+            c_j_per_k: 38.0e6,
+        };
+        let model = MultiRoomModel::sample_house(&whole);
+        // Sparse: 2 days of the thermal-mass fixture is far too
+        // short to separate anything, and says so.
+        let import = parse_room_series_csv(&synthetic_room_ua_c_series_csv(2)).expect("parses");
+        let report = assess_room_series(&import, &model, 12_000.0);
+        assert!(!report.ua_c_fit.is_fitted());
+        assert!(
+            report
+                .ua_c_fit
+                .reasons
+                .join("; ")
+                .contains("at least 14"),
+            "{:?}",
+            report.ua_c_fit.reasons
+        );
+        assert!(
+            report
+                .summary_lines()
+                .join("\n")
+                .contains("Heat-loss vs thermal-mass fit: not identifiable"),
+            "refusal is reported, not silent"
+        );
+        // Unneeded: the slice-13 share fixture's thermal mass really
+        // does follow heat loss, and the tied fit already explains
+        // the rooms — separation must not invent a difference, and
+        // the earned share fit stands.
+        let import = parse_room_series_csv(&synthetic_room_share_series_csv(14)).expect("parses");
+        let report = assess_room_series(&import, &model, 12_000.0);
+        assert!(
+            report.share_fit.is_fitted(),
+            "{:?}",
+            report.share_fit.reasons
+        );
+        assert!(
+            !report.ua_c_fit.is_fitted(),
+            "tied thermal mass already explains the share fixture"
+        );
+        assert!(
+            !report.ua_c_fit.reasons.is_empty(),
+            "refusal must say why"
+        );
+    }
+
+    #[test]
+    fn room_thermal_mass_shares_settings_and_split() {
+        // Slice 15 representation: thermal-mass share defaults to
+        // heat-loss share (legacy behaviour byte-for-byte in the
+        // model), persists on its own settings line, corrupt/absent
+        // lines fall back, and the split preserves both totals with
+        // separated shares.
+        let whole = ThermalModel {
+            ua_w_per_k: 210.0,
+            c_j_per_k: 38.0e6,
+        };
+        let mut shares = sample_room_shares();
+        let tied = MultiRoomModel::split_whole_house(&whole, &shares, sample_room_couplings())
+            .expect("tied split");
+        for (room, share) in tied.rooms.iter().zip(&shares) {
+            assert!((room.c_j_per_k - whole.c_j_per_k * share.house_share).abs() < 1.0);
+        }
+        shares[0].thermal_mass_share = 0.22;
+        shares[1].thermal_mass_share = 0.34;
+        shares[2].thermal_mass_share = 0.26;
+        shares[3].thermal_mass_share = 0.18;
+        let separated =
+            MultiRoomModel::split_whole_house(&whole, &shares, sample_room_couplings())
+                .expect("separated split");
+        assert!((separated.total_ua_w_per_k() - 210.0).abs() < 1e-9);
+        assert!((separated.total_c_j_per_k() - 38.0e6).abs() < 1.0);
+        assert!(
+            separated.rooms[1].c_j_per_k > tied.rooms[1].c_j_per_k,
+            "heavy kitchen carries more thermal mass"
+        );
+        // Settings round-trip through the profile.
+        let mut profile = HouseProfile::from_settings(
+            "postcode=SY23 1AA\nhouse_type=semi\nage=pre1930\nbedrooms=3\nfloor_area_m2=90\nwalls=solid-uninsulated\nheating=gas\n",
+        )
+        .expect("profile parses");
+        profile.rooms = shares.clone();
+        let text = profile.to_settings();
+        assert!(text.contains("room_c_shares=0.2200,0.3400,0.2600,0.1800"), "{text}");
+        let back = HouseProfile::from_settings(&text).expect("round-trip parses");
+        for (room, share) in back.rooms.iter().zip(&shares) {
+            assert!(
+                (room.thermal_mass_share - share.thermal_mass_share).abs() < 0.001,
+                "{} thermal-mass share {} vs {}",
+                room.name,
+                room.thermal_mass_share,
+                share.thermal_mass_share
+            );
+            assert!((room.house_share - share.house_share).abs() < 0.001);
+        }
+        // Legacy file (no room_c_shares line): thermal mass follows
+        // heat loss exactly as pre-slice-15 builds behaved.
+        let legacy: String = text
+            .lines()
+            .filter(|line| !line.starts_with("room_c_shares="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let back = HouseProfile::from_settings(&legacy).expect("legacy parses");
+        for room in &back.rooms {
+            assert!((room.thermal_mass_share - room.house_share).abs() < 1e-9);
+        }
+        // Corrupt line: same fallback, profile still loads.
+        let corrupt = text.replace(
+            "room_c_shares=0.2200,0.3400,0.2600,0.1800",
+            "room_c_shares=nonsense",
+        );
+        let back = HouseProfile::from_settings(&corrupt).expect("corrupt c-shares still loads");
+        for room in &back.rooms {
+            assert!((room.thermal_mass_share - room.house_share).abs() < 1e-9);
+        }
+        // Editing path rescales thermal-mass percentages too, and
+        // nonsense is refused.
+        let mut edited = shares.clone();
+        for room in &mut edited {
+            room.thermal_mass_share *= 100.0;
+        }
+        let normalised = normalise_room_shares(&edited).expect("normalises");
+        let c_sum: f64 = normalised.iter().map(|r| r.thermal_mass_share).sum();
+        assert!((c_sum - 1.0).abs() < 1e-9, "c sum {c_sum}");
+        edited[0].thermal_mass_share = 0.0;
+        assert!(normalise_room_shares(&edited).is_err());
+    }
+
+    #[test]
+    fn room_time_constants_reach_advisory_and_suggestions() {
+        // Slice 16: separated thermal-mass shares already drove the
+        // rooms simulation; now their per-room time constants are
+        // reported on the advisory/suggestion surfaces too, with
+        // the whole-house advisory honestly unchanged (totals are
+        // preserved by the split).
+        let whole = ThermalModel {
+            ua_w_per_k: 210.0,
+            c_j_per_k: 38.0e6,
+        };
+        let mut shares = sample_room_shares();
+        // Tied: every room cools at the whole-house rate.
+        for t in room_time_constants(&whole, &shares) {
+            assert!(!t.separated());
+            assert!((t.tau_hours.unwrap() - whole.tau_hours()).abs() < 1e-9);
+        }
+        // Separated (slice-15 fixture): light front room fast,
+        // heavy kitchen slow, ratio = share ratios.
+        shares[0].thermal_mass_share = 0.22;
+        shares[1].thermal_mass_share = 0.34;
+        shares[2].thermal_mass_share = 0.26;
+        shares[3].thermal_mass_share = 0.18;
+        let taus = room_time_constants(&whole, &shares);
+        assert!(taus.iter().all(|t| t.separated()));
+        assert!(
+            taus[1].tau_hours.unwrap() > taus[0].tau_hours.unwrap() * 2.0,
+            "kitchen {:?} vs front {:?}",
+            taus[1].tau_hours,
+            taus[0].tau_hours
+        );
+        // Matches the multi-room model's own C/UA per room.
+        let model =
+            MultiRoomModel::split_whole_house(&whole, &shares, sample_room_couplings()).unwrap();
+        for (t, room) in taus.iter().zip(&model.rooms) {
+            let own = room.c_j_per_k / room.ua_w_per_k / 3600.0;
+            assert!((t.tau_hours.unwrap() - own).abs() < 1e-9);
+        }
+        // No own heat loss: no own time constant, said plainly.
+        let mut internal = shares.clone();
+        internal[0].house_share = 0.0;
+        assert_eq!(room_time_constants(&whole, &internal)[0].tau_hours, None);
+        let text = room_time_constants_text(&whole, &shares);
+        assert!(text.contains("assumed split, not measured"), "{text}");
+        assert!(text.contains("Kitchen ~"), "{text}");
+
+        // Advisory: note appears only when separated, and the
+        // whole-house figures are identical tied vs separated.
+        let mut profile = stone_house();
+        let tied = advisory_outlook(&profile, &whole, &synthetic_forecast());
+        assert!(
+            !tied.notes.iter().any(|n| n.contains("time constant")),
+            "{:?}",
+            tied.notes
+        );
+        profile.rooms = shares.clone();
+        let separated = advisory_outlook(&profile, &whole, &synthetic_forecast());
+        assert_eq!(tied.advisory_fuel_kwh, separated.advisory_fuel_kwh);
+        assert_eq!(tied.days, separated.days);
+        let note = separated
+            .notes
+            .iter()
+            .find(|n| n.contains("time constant"))
+            .expect("separated note");
+        assert!(note.contains("Front room cools fastest"), "{note}");
+        assert!(note.contains("Kitchen slowest"), "{note}");
+        assert!(note.contains("do not change with the room split"), "{note}");
+        assert!(note.contains("room-share uncertainty is not included"), "{note}");
+        assert_eq!(separated.room_time_constants.len(), 4);
+
+        // Cold-room suggestion evidence names the rate and shares.
+        let summaries = vec![RoomSummary {
+            name: "Front room".to_string(),
+            initial_c: 16.0,
+            final_c: 10.0,
+            min_c: 10.0,
+            max_c: 18.0,
+            hours_below_setpoint: Some(20.0),
+            hours_at_or_below_frost_c: 0.0,
+            frost_risk: false,
+        }];
+        let inputs = suggestion_inputs_from(
+            &profile,
+            &separated,
+            None,
+            &[],
+            &summaries,
+            None,
+            500_000.0,
+        );
+        let (suggestions, _) = evaluate_suggestions(&inputs, &SuggestionLog::default());
+        let cold = suggestions
+            .iter()
+            .find(|s| s.kind == SuggestionKind::ColdRoom)
+            .expect("cold-room suggestion");
+        assert!(cold.evidence.contains("time constant is ~"), "{}", cold.evidence);
+        assert!(
+            cold.evidence.contains("thermal-mass share 22% vs heat-loss share 34%"),
+            "{}",
+            cold.evidence
+        );
+        assert!(cold.evidence.contains("cools faster"), "{}", cold.evidence);
+        assert!(
+            cold.evidence.contains("assumed, not measured"),
+            "{}",
+            cold.evidence
+        );
+    }
+
     // ---- slice 12: supervisor suggestions ----
 
     fn suggestion_inputs() -> SuggestionInputs {
@@ -12638,11 +13917,15 @@ not-a-time,Kitchen,18.0,,
                 frost_risk: false,
                 hours_at_or_below_frost_c: 0.0,
                 setpoint_c: Some(18.0),
+                time_constant_hours: None,
+                house_share: None,
+                thermal_mass_share: None,
             }],
             frost_threshold_c: 7.0,
             room_corrections: Vec::new(),
             room_share_fit: None,
             room_coupling_fit: None,
+            room_ua_c_fit: None,
             room_series_present: true,
             room_series_unfitted_reason: None,
         }
@@ -12911,6 +14194,44 @@ not-a-time,Kitchen,18.0,,
         }
         let (s, _) = evaluate_suggestions(&inputs, &empty);
         assert!(s.is_empty(), "{s:?}");
+        // Slice 15: shares merely confirm the assumption but a
+        // material separated thermal-mass share still earns the one
+        // suggestion, naming the typed thermal-mass percentages; a
+        // confirming separation suggests nothing.
+        inputs.room_ua_c_fit = Some(RoomUaCFitReport {
+            fitted: Some(vec![RoomUaCFitRoom {
+                name: "Kitchen".to_string(),
+                assumed_ua_share: 0.22,
+                ua_share: 0.22,
+                ua_share_interval: (0.19, 0.25),
+                assumed_c_share: 0.22,
+                c_share: 0.34,
+                c_share_interval: (0.31, 0.37),
+                time_constant_hours: 78.0,
+                assumed_time_constant_hours: 50.0,
+            }]),
+            reasons: Vec::new(),
+            compared_points: 2600,
+            residual_rmse_c: Some(0.04),
+            baseline_rmse_c: Some(0.18),
+            max_parameter_correlation: Some(0.99),
+        });
+        let (s, _) = evaluate_suggestions(&inputs, &empty);
+        assert_eq!(kinds(&s), [SuggestionKind::RoomShareCorrection]);
+        assert!(s[0].title.contains("thermal mass"), "{}", s[0].title);
+        assert!(
+            s[0].body.contains("Kitchen house 22%, thermal mass 34%"),
+            "{}",
+            s[0].body
+        );
+        assert!(s[0].body.contains("never applied"), "{}", s[0].body);
+        if let Some(fit) = &mut inputs.room_ua_c_fit {
+            if let Some(rooms) = &mut fit.fitted {
+                rooms[0].c_share = rooms[0].assumed_c_share;
+            }
+        }
+        let (s, _) = evaluate_suggestions(&inputs, &empty);
+        assert!(s.is_empty(), "{s:?}");
     }
 
     #[test]
@@ -13045,6 +14366,7 @@ not-a-time,Kitchen,18.0,,
             }],
             share_fit: RoomShareFitReport::not_fitted(vec!["test".to_string()]),
             coupling_fit: RoomCouplingFitReport::not_fitted(vec!["test".to_string()]),
+            ua_c_fit: RoomUaCFitReport::not_fitted(vec!["test".to_string()]),
             context_points: 672,
             context_span_days: 14.0,
             notes: Vec::new(),

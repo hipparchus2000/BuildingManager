@@ -1132,6 +1132,9 @@ impl App {
             });
             muted(ui, format!("Tariff: {} · Estimates ±{:.0}% while learning · Edit tariff from your bill in Settings",
                 outlook.tariff_description, outlook.uncertainty_pct));
+            for note in &outlook.notes {
+                muted(ui, note.clone());
+            }
         });
     }
 
@@ -1152,16 +1155,23 @@ impl App {
                         section_title(ui, "Room temperatures this week");
                         muted(ui, "Simulated on the dumb timer, thermostat in the first room.");
                         egui::Grid::new("rooms").striped(true).spacing([22.0, 8.0]).show(ui, |ui| {
-                            for h in ["Room", "Min", "Max", "End", "Below setpoint"] {
+                            for h in ["Room", "Min", "Max", "End", "Below setpoint", "Cools in ~"] {
                                 ui.label(egui::RichText::new(h).strong().color(MUTED));
                             }
                             ui.end_row();
+                            // Slice 16: per-room time constants from
+                            // the (possibly separated) shares.
+                            let taus = room_time_constants(&model, &p.rooms);
                             for r in &summaries {
                                 ui.label(egui::RichText::new(&r.name).strong());
                                 ui.label(format!("{:.1}°C", r.min_c));
                                 ui.label(format!("{:.1}°C", r.max_c));
                                 ui.label(format!("{:.1}°C", r.final_c));
                                 ui.label(r.hours_below_setpoint.map(|h| format!("{h:.0} h")).unwrap_or_else(|| "—".into()));
+                                ui.label(taus.iter().find(|t| t.name == r.name)
+                                    .and_then(|t| t.tau_hours)
+                                    .map(|tau| format!("{tau:.0} h"))
+                                    .unwrap_or_else(|| "—".into()));
                                 ui.end_row();
                             }
                         });
@@ -1196,7 +1206,7 @@ impl App {
                 // to sum to 1 and persists to the local profile.
                 card(ui, |ui| {
                     section_title(ui, "Edit a room (assumed split)");
-                    muted(ui, "Select a room, adjust its share of the house and radiators, then save. Shares are normalised to add up to 100%.");
+                    muted(ui, "Select a room, adjust its share of heat loss, thermal mass and radiators, then save. Shares are normalised to add up to 100%. Thermal mass usually follows heat loss; heavy stone/brick rooms hold more.");
                     if let Some(profile) = self.profile.as_mut() {
                         if self.selected_room >= profile.rooms.len() { self.selected_room = 0; }
                         ui.horizontal_wrapped(|ui| {
@@ -1212,8 +1222,12 @@ impl App {
                                 ui.text_edit_singleline(&mut room.name);
                             });
                             let mut house_pct = room.house_share * 100.0;
-                            if ui.add(egui::Slider::new(&mut house_pct, 1.0..=80.0).text("Share of house %")).changed() {
+                            if ui.add(egui::Slider::new(&mut house_pct, 1.0..=80.0).text("Share of heat loss %")).changed() {
                                 room.house_share = house_pct / 100.0;
+                            }
+                            let mut mass_pct = room.thermal_mass_share * 100.0;
+                            if ui.add(egui::Slider::new(&mut mass_pct, 1.0..=80.0).text("Share of thermal mass %")).changed() {
+                                room.thermal_mass_share = mass_pct / 100.0;
                             }
                             let mut heat_pct = room.heating_share * 100.0;
                             if ui.add(egui::Slider::new(&mut heat_pct, 0.0..=80.0).text("Share of radiators %")).changed() {
@@ -1244,7 +1258,7 @@ impl App {
                     }
                 });
                 card(ui, |ui| muted(ui, format!(
-                    "Honest labels: room shares, gains and coupling are assumptions, not measurements. Whole-house uncertainty ±{:.0}% applies to every room figure, and whole-house advice remains the default.",
+                    "Honest labels: room shares, gains and coupling are assumptions, not measurements. Whole-house uncertainty ±{:.0}% applies to every room figure, but it does not include room heat-loss/thermal-mass share uncertainty. 'Cools in' is each room's assumed time constant on its own heat loss (coupling excluded) — a thermal-mass share above the heat-loss share means a slower, heavier room. Whole-house advice remains the default.",
                     learning.uncertainty_pct)));
             }
             Err(e) => { ui.colored_label(egui::Color32::RED, e); }
@@ -1700,5 +1714,15 @@ mod tests {
         let summaries = run_rooms(&p, &ThermalModel::from_profile(&p), &synthetic_forecast())
             .unwrap();
         assert_eq!(summaries.len(), p.rooms.len());
+        // Slice 16: separated shares give separated time constants
+        // for the rooms table.
+        let mut separated = p.clone();
+        separated.rooms[0].thermal_mass_share = 0.22;
+        separated.rooms[1].thermal_mass_share = 0.34;
+        separated.rooms[2].thermal_mass_share = 0.26;
+        separated.rooms[3].thermal_mass_share = 0.18;
+        let taus = room_time_constants(&ThermalModel::from_profile(&separated), &separated.rooms);
+        assert!(taus[1].tau_hours.unwrap() > taus[0].tau_hours.unwrap() * 2.0);
+        assert!(taus.iter().all(|t| t.separated()));
     }
 }

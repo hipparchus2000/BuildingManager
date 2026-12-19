@@ -33,9 +33,13 @@ crates/bm-core/      pure Rust, zero dependencies
                      preserving total UA/C, exact steady state,
                      energy accounting, frost-risk summary;
                      assumed splits (sample house by default;
-                     shares, gains, setpoints and coupling all
-                     user-editable, persisted in settings,
-                     slices 9b/10), whole-house stays the default
+                     heat-loss, thermal-mass (slice 15 — equal
+                     to heat-loss share until edited/fitted
+                     separately, own settings line, legacy
+                     files unchanged), radiator shares, gains,
+                     setpoints and coupling all user-editable,
+                     persisted in settings, slices 9b/10/15),
+                     whole-house stays the default
   suggestions        supervisor suggestions (slice 12): deterministic
                      bounded rule engine over advisory/alerts/
                      learning/tariff/rooms evidence — heat-start
@@ -43,8 +47,9 @@ crates/bm-core/      pure Rust, zero dependencies
                      window, learning/room-series data gaps, fitted
                      equivalent-gain correction worth typing in
                      (superseded by a fitted slice-13 joint share
-                     split, with slice-14 fitted coupling named in
-                     the same suggestion, where earned); each with
+                     split, with slice-14 fitted coupling and
+                     slice-15 separated thermal-mass shares named
+                     in the same suggestion, where earned); each with
                      evidence,
                      uncertainty, validity
                      window, setpoints clamped 12–22 °C, explicit
@@ -100,12 +105,44 @@ crates/bm-core/      pure Rust, zero dependencies
                      multi-start dispersion (starts converging to
                      different splits fitting almost equally well)
                      refused; otherwise coupling stays assumed and
-                     the slice-13 result stands
+                     the slice-13 result stands.
+                     Slice 15 extends the same joint fit with
+                     thermal-mass (C) shares freed from heat-loss
+                     (UA) shares (each summing to 100%, bounded
+                     ±15 points from assumed), gated harder still
+                     because at steady state thermal mass is
+                     invisible — only warm-up/cool-down dynamics
+                     identify it: ≥14 days, ≥500 compared
+                     half-hours/room, outside varied ≥6 °C, real
+                     heating cycling (≥12 large changes, ≥48
+                     half-hours heating hard and ≥48 effectively
+                     off), room temperatures varied ≥3 °C,
+                     thermal-mass share standard errors ≤2
+                     points, correlation ≤0.999, at-bound
+                     refused, multi-start dispersion refused, a
+                     material separation (≥5 points from both
+                     assumed and heat-loss share) and a material
+                     simulated-RMSE improvement over the best
+                     simpler tied fit required; coupling held at
+                     assumed (or slice-14 fitted) values, since
+                     freeing coupling alongside thermal mass is
+                     not identifiable (correlation 0.9997 even
+                     at 56 days on the fixture — found live);
+                     otherwise thermal mass stays following
+                     heat-loss share and the slice-13/14 result
+                     stands
   controller         deterministic, clamped 12–22 °C, anti-short-cycle
   weather            postcodes.io + Open-Meteo URL builders / parsers,
                      forecast + daily summaries, synthetic fallback
   advisory           7-day predictions vs dumb-timer baseline,
-                     uncertainty labelling (prior-only until fitted)
+                     uncertainty labelling (prior-only until fitted);
+                     slice 16: per-room time constants from the
+                     (possibly separated) shares carried on the
+                     outlook, separated-shares note stating the
+                     whole-house figures are unchanged by the
+                     split, cold-room evidence naming the rate,
+                     uncertainty scope stated (whole-house heat
+                     loss only, not room shares)
   alerts             notification decision engine (slice 7a): house-cold /
                      dog-home / frost / heating-failure-suspected,
                      hysteresis + repeat-interval anti-nag, quiet hours
@@ -145,14 +182,17 @@ crates/bm-desktop/   Windows/Mac/Linux binary
   --rooms            multi-room view: assumed room split of the
                      whole-house model (saved assumptions),
                      synthetic week, ±uncertainty; dashboard
-                     rooms card (slices 9b/10) shows the same
+                     rooms card (slices 9b/10/15) shows the same
                      model on the live forecast with editable
-                     shares/gains/setpoints/coupling
+                     heat-loss/thermal-mass/radiator shares,
+                     gains/setpoints/coupling
   --sample-rooms     sample multi-room scenario JSON
   --check-rooms      validate a per-room temperature export +
                      coverage/residuals/gated correction report
-                     incl. slice-13 joint share fit and slice-14
-                     joint coupling fit, or their refusal reasons;
+                     incl. slice-13 joint share fit, slice-14
+                     joint coupling fit and slice-15 heat-loss/
+                     thermal-mass separation, or their refusal
+                     reasons;
                      records/applies nothing;
                      dashboard rooms card shows the same check
                      when buildingmanager-rooms-temp.csv/.json
@@ -170,6 +210,12 @@ crates/bm-desktop/   Windows/Mac/Linux binary
                      rooms driven apart, 72-hour heating blocks,
                      28 days by default so coupling is
                      identifiable
+  --sample-room-ua-c synthetic per-room export whose truth
+                     separates thermal-mass share (22/34/26/18%)
+                     from heat-loss share (34/22/22/22%, heavy
+                     kitchen/light front room), heating cycled
+                     in 24-hour blocks, 28 days by default so
+                     warm-up/cool-down dynamics identify it
   --suggestions      bounded supervisor suggestions (slice 12):
                      preview records nothing; --record appends
                      shown suggestions to the append-only
@@ -733,10 +779,122 @@ Settings. Target: under 5 minutes, no jargon (no "UA" on screen — that is
       and recorded nothing; dashboard card showed the same fit.
       Advisory only; nothing is switched, no vendor/control/LLM
       code.
-- [ ] Later: UA-vs-C share separation (needs richer series and
-      identifiability care beyond slices 13–14), LLM rephrasing of
-      slice-12 suggestions (needs Jeff/a vendor; rules/bounds/log
-      already in place), other countries.
+- [x] **Slice 15 (19 Dec 2026):** UA-vs-C share separation — the
+      "Later" item, gated harder than slices 13–14 because thermal
+      mass is invisible at steady state: only warm-up/cool-down
+      dynamics separate a heavy room from a leaky one, and both bend
+      the same trajectory as radiator share and gains. Representation
+      first, so fitted values can be typed in: `RoomShare` gains a
+      thermal-mass share (equal to heat-loss share by default, so
+      the sample house and every older settings file behave exactly
+      as before), persisted on its own `room_c_shares=` settings line
+      (older builds ignore it; absent/corrupt falls back to thermal
+      mass following heat loss), editable on the dashboard rooms
+      card and in the GUI rooms editor (percentages rescaled to
+      100%, nonsense refused saving nothing), shown in `--rooms`
+      and the dashboard table. The slice-13/14 joint simulation-error
+      fit is extended with thermal-mass shares freed from heat-loss
+      shares (each summing to 100%, bounded ±15 points from assumed;
+      simpler modes preserve each room's assumed heaviness ratio as
+      its heat-loss share moves, so typed separated values are not
+      undone). Coupling is held fixed in this fit — at the assumed
+      values, or at slice-14 fitted values where earned — because
+      freeing coupling alongside thermal mass is not identifiable
+      in practice (found live on the fixture: parameter correlation
+      0.9997 even at 56 days, a room's time constant trading directly
+      against conductance to its neighbours; the two weakest
+      separations are earned one at a time and re-checked after
+      typing). Gates, all required on top of every slice-13 gate or
+      the report says heat-loss vs thermal-mass is "not identifiable
+      from this series" with reasons and the best simpler earned fit
+      stands: ≥14 days, ≥500 compared half-hours per room, outside
+      varied ≥6 °C, heating actually cycling (≥12 large changes,
+      ≥48 half-hours heating hard and ≥48 effectively off), room
+      temperatures varied ≥3 °C, thermal-mass share standard errors
+      ≤2 points, thermal-mass correlation ≤0.999, no value at its
+      correction bound, deterministic multi-start dispersion
+      (thermal-mass shares perturbed heavy/light) refused, a
+      material separation (a thermal-mass share ≥5 points from both
+      its assumed value and its heat-loss share), and a material
+      simulated-RMSE improvement over the best tied fit (≥0.01 °C
+      and ≥5%; a tied fit already at the noise floor refuses
+      separation without another joint fit). Intervals floored at
+      ±3 points, statistical only; per-room time constants (C/UA)
+      reported as the plain-English meaning. Typed heat-loss and
+      thermal-mass percentages suggested (with radiator shares/gains
+      fitted alongside — type together or not at all), never applied
+      or saved automatically; whole-house remains the default.
+      Surfaced in `--check-rooms` and the dashboard rooms card (same
+      report), a slice-12 suggestion naming typed thermal-mass
+      percentages when material (≥3 points), and
+      `--sample-room-ua-c [file] [days]` synthetic known-truth
+      separation (heat-loss 34/22/22/22%, thermal-mass 22/34/26/18%
+      — heavy kitchen, light front room — radiator/gains/coupling
+      as assumed, heating cycled in 24-hour blocks with wide
+      outside swings, 28 days by default).
+      65 core + 9 desktop + 8 GUI tests (3 new core: 28-day
+      known-truth recovery incl. JSON — heat-loss/thermal-mass
+      shares within 4 points, intervals covering truth, heavy
+      kitchen time constant >1.8× light front room, joint RMSE
+      beating the tied baseline; 2-day sparse and share-fixture
+      already-explained refusals; thermal-mass settings
+      round-trip/legacy/corrupt, separated split preserving both
+      totals, editing rescale/refusal; suggestion naming in the
+      existing suggestions test; 1 desktop test extended through
+      `--check-rooms`, dashboard card/form and `--rooms`).
+      Verified live locally: sample-csv/room/import fitted whole
+      house (UA 220) + `--sample-room-ua-c` + `--check-rooms`
+      recovered heat-loss 34/22/22/22%, thermal-mass 22/34/26/18%
+      (truth above), RMSE 0.04 vs 0.18 °C tied, totals scale
+      95%/95% diagnostic; 2-day refusal with reasons;
+      `--suggestions` preview named the typed split and thermal
+      mass and recorded nothing; dashboard card showed the same
+      fit, thermal-mass form edit POST saved
+      (`room_c_shares=0.2200,0.3400,0.2600,0.1800`), zero
+      thermal-mass edit refused with settings unchanged.
+      Advisory only; nothing is switched, no vendor/control/LLM
+      code.
+- [x] **Slice 16 (19 Dec 2026):** separated shares reach every
+      surface — verification first: the rooms forecast (`--rooms`,
+      dashboard card, GUI rooms, cold-room suggestion summaries)
+      already simulated with slice-15 thermal-mass shares via
+      `split_whole_house`, but per-room time constants were only
+      shown in the `--check-rooms` fit report, the 7-day advisory
+      said nothing about separated shares (so a typed slice-15
+      fit could look like it did nothing), cold-room evidence hid
+      the cooling rate behind the prediction, and the ±%
+      uncertainty range never stated that it brackets whole-house
+      heat loss only. Core: `room_time_constants` /
+      `room_time_constants_text` (tau = thermal-mass share × C /
+      heat-loss share × UA, coupling excluded — same definition
+      as the slice-15 report; no own heat loss = no own time
+      constant, said plainly; ≥3 points = separated, the existing
+      materiality threshold), carried on `AdvisoryOutlook`;
+      advisory note only when separated (fastest/slowest room,
+      whole-house totals preserved so advisory figures unchanged,
+      rooms view/cold-room suggestion use the separated shares,
+      room-share uncertainty not in the ±% figure); cold-room
+      suggestion evidence names time constant + shares +
+      faster/slower than the house average. Surfaces: `--rooms`
+      time-constant line, dashboard rooms card column, GUI rooms
+      "Cools in ~" column, GUI dashboard now renders advisory
+      notes; uncertainty-scope sentence on all three rooms
+      surfaces. 66 core + 9 desktop + 8 GUI tests (1 new core:
+      tied = whole-house tau, separated fixture kitchen >2× front
+      room and matching model C/UA, no-heat-loss room, advisory
+      note present/absent with days/fuel identical tied vs
+      separated, cold-room evidence wording; desktop/GUI tests
+      extended). Verified live locally with separated settings
+      (thermal mass 22/34/26/18%): `--rooms` Front room ~24 h /
+      Kitchen ~57 h / Bedroom 1 ~44 h / Bedroom 2 ~30 h with
+      uncertainty scope; `--forecast` note named fastest/slowest
+      and unchanged whole-house figures; dashboard card showed
+      the time-constant column (~57 h kitchen); `--suggestions`
+      preview recorded nothing. Advisory only; nothing is
+      switched, no vendor/control/LLM code.
+- [ ] Later: LLM rephrasing of slice-12 suggestions (needs
+      Jeff/a vendor; rules/bounds/log already in place), other
+      countries.
 
 ## Safety & honesty rules (non-negotiable)
 

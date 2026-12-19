@@ -67,7 +67,10 @@
 //!                              13) and, only where rooms differed
 //!                              enough and stricter gates again are
 //!                              met, internal-wall coupling fitted
-//!                              jointly with it (slice 14);
+//!                              jointly with it (slice 14) and, only
+//!                              where a longer dynamically rich series
+//!                              earns it, heat-loss share separated
+//!                              from thermal-mass share (slice 15);
 //!                              records/applies nothing
 //!   buildingmanager --sample-rooms-temp [file] [days]
 //!                              write a synthetic per-room export with
@@ -83,6 +86,12 @@
 //!                              coupling, rooms driven apart so
 //!                              coupling is identifiable (.json for
 //!                              JSON)
+//!   buildingmanager --sample-room-ua-c [file] [days]
+//!                              write a synthetic per-room export whose
+//!                              truth separates thermal-mass share
+//!                              from heat-loss share, heating cycled
+//!                              so warm-up/cool-down dynamics make
+//!                              it identifiable (.json for JSON)
 //!   buildingmanager --suggestions [--record] [postcode]
 //!                              bounded supervisor suggestions (slice
 //!                              12): deterministic rules over the
@@ -126,6 +135,10 @@ fn main() {
             args.get(2).map(|s| s.as_str()),
             args.get(3).map(|s| s.as_str()),
         ),
+        Some("--sample-room-ua-c") => sample_room_ua_c_cli(
+            args.get(2).map(|s| s.as_str()),
+            args.get(3).map(|s| s.as_str()),
+        ),
         Some("--tariff") => tariff_cli(),
         Some("--alerts") => alerts_cli(&args[2..]),
         Some("--suggestions") => suggestions_cli(&args[2..]),
@@ -148,7 +161,7 @@ fn main() {
             bright_fetch_cli(&profile, days.clamp(1, 366));
         }
         Some("--help") | Some("-h") => {
-            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --tariff   tariff in use + dated UK price-cap defaults\n  buildingmanager --alerts [postcode] [--observed <file>]   house-cold/dog-home/frost alert check (records sent alerts, anti-nag); observed export adds the heating-failure check\n  buildingmanager --check-observed <file>   validate a read-only observed CSV/JSON export (timestamp_utc,indoor_c,heating_on,fuel_kwh) and preview the heating-failure check\n  buildingmanager --sample-observed [file]   write a fresh synthetic observed export ending now (.json for JSON)\n  buildingmanager --demo    advisory demo, synthetic weather\n  buildingmanager --rooms    multi-room view (assumed room split — edit shares/gains/setpoints/coupling on the dashboard — synthetic week, advisory only)\n  buildingmanager --sample-rooms [file]   write sample multi-room scenario JSON\n  buildingmanager --check-rooms <file>   validate a per-room temperature CSV/JSON export (timestamp_utc,room,temp_c[,t_out_c,heating_w]): coverage, residuals vs the assumed room split, bounded equivalent-gain correction and, only where stricter identifiability gates are met, a joint radiator/house-share fit and internal-wall coupling fitted jointly with it; records/applies nothing\n  buildingmanager --sample-rooms-temp [file] [days]   write synthetic per-room export with known truth (.json for JSON)\n  buildingmanager --sample-room-shares [file] [days]   write synthetic per-room export whose truth is a different room split (heating varied so shares are identifiable; .json for JSON)\n  buildingmanager --sample-room-couplings [file] [days]   write synthetic per-room export whose truth is different internal-wall coupling (rooms driven apart so coupling is identifiable; .json for JSON)\n  buildingmanager --suggestions [--record] [postcode]   bounded supervisor suggestions from advisory/alerts/learning/tariff/rooms evidence (deterministic rules, no LLM/network; suggestion only — nothing is switched); preview records nothing, --record appends shown suggestions to the append-only log (anti-nag)\n  buildingmanager --suggestions --log [n]   view recent recorded suggestions");
+            println!("BuildingManager — each house learns itself (UK first).\n\n  buildingmanager           onboarding wizard\n  buildingmanager --serve [port]   web UI + phone PWA (default 8765)\n  buildingmanager --forecast [postcode]   live 7-day forecast + advisory vs dumb timer\n  buildingmanager --import-csv <file> [room-temp.csv]   import half-hourly meter CSV (Bright merged shape), optionally merge a room-temperature log, fit your house\n  buildingmanager --sample-csv [file]   write synthetic sample meter data\n  buildingmanager --sample-room-csv [file]   write matching synthetic room-temperature log\n  buildingmanager --bright-setup   connect your Bright account (login stays on this device)\n  buildingmanager --bright [days]   fetch half-hourly data from Bright and fit your house\n  buildingmanager --tariff   tariff in use + dated UK price-cap defaults\n  buildingmanager --alerts [postcode] [--observed <file>]   house-cold/dog-home/frost alert check (records sent alerts, anti-nag); observed export adds the heating-failure check\n  buildingmanager --check-observed <file>   validate a read-only observed CSV/JSON export (timestamp_utc,indoor_c,heating_on,fuel_kwh) and preview the heating-failure check\n  buildingmanager --sample-observed [file]   write a fresh synthetic observed export ending now (.json for JSON)\n  buildingmanager --demo    advisory demo, synthetic weather\n  buildingmanager --rooms    multi-room view (assumed room split — edit shares/thermal-mass shares/gains/setpoints/coupling on the dashboard — synthetic week, advisory only)\n  buildingmanager --sample-rooms [file]   write sample multi-room scenario JSON\n  buildingmanager --check-rooms <file>   validate a per-room temperature CSV/JSON export (timestamp_utc,room,temp_c[,t_out_c,heating_w]): coverage, residuals vs the assumed room split, bounded equivalent-gain correction and, only where stricter identifiability gates are met, a joint radiator/house-share fit, internal-wall coupling fitted jointly with it, and heat-loss share separated from thermal-mass share; records/applies nothing\n  buildingmanager --sample-rooms-temp [file] [days]   write synthetic per-room export with known truth (.json for JSON)\n  buildingmanager --sample-room-shares [file] [days]   write synthetic per-room export whose truth is a different room split (heating varied so shares are identifiable; .json for JSON)\n  buildingmanager --sample-room-couplings [file] [days]   write synthetic per-room export whose truth is different internal-wall coupling (rooms driven apart so coupling is identifiable; .json for JSON)\n  buildingmanager --sample-room-ua-c [file] [days]   write synthetic per-room export whose truth separates thermal-mass share from heat-loss share (heating cycled so warm-up/cool-down dynamics make it identifiable; .json for JSON)\n  buildingmanager --suggestions [--record] [postcode]   bounded supervisor suggestions from advisory/alerts/learning/tariff/rooms evidence (deterministic rules, no LLM/network; suggestion only — nothing is switched); preview records nothing, --record appends shown suggestions to the append-only log (anti-nag)\n  buildingmanager --suggestions --log [n]   view recent recorded suggestions");
         }
         _ => wizard_cli(),
     }
@@ -1325,8 +1338,9 @@ fn room_series_report_lines(
 /// (slice 11) and report coverage, residuals against the assumed
 /// room split, and — only where the gates are met — a bounded
 /// equivalent-gain correction per room, a joint radiator/house-share
-/// fit (slice 13) and internal-wall coupling fitted jointly with it
-/// (slice 14). Records nothing, applies nothing; the whole-house
+/// fit (slice 13), internal-wall coupling fitted jointly with it
+/// (slice 14) and heat-loss share separated from thermal-mass share
+/// (slice 15). Records nothing, applies nothing; the whole-house
 /// model remains the default for advice and alerts. No account,
 /// network or hardware needed.
 fn check_rooms_cli(path: Option<&str>) {
@@ -1393,7 +1407,7 @@ fn check_rooms_cli(path: Option<&str>) {
         }
         Err(e) => println!("Room model refused: {e}"),
     }
-    println!("Check only — nothing recorded, nothing applied, nothing switched. Assumed splits and coupling stay assumptions until measured series like this earn a correction, and even then you decide whether to type the suggested gains, room split or coupling into the dashboard.");
+    println!("Check only — nothing recorded, nothing applied, nothing switched. Assumed splits and coupling stay assumptions until measured series like this earn a correction, and even then you decide whether to type the suggested gains, room split, coupling or thermal-mass shares into the dashboard.");
 }
 
 /// `--sample-rooms-temp [file] [days]`: write the synthetic per-room
@@ -1472,6 +1486,33 @@ fn sample_room_couplings_cli(path: Option<&str>, days: Option<&str>) {
     }
 }
 
+/// `--sample-room-ua-c [file] [days]`: write the slice-15 synthetic
+/// per-room export whose truth separates thermal-mass share from
+/// heat-loss share (heat-loss 34/22/22/22%, thermal-mass
+/// 22/34/26/18% vs assumed thermal mass following heat loss; heavy
+/// kitchen, light front room), heating cycled in 24-hour blocks so
+/// warm-up/cool-down dynamics make the separation identifiable.
+/// Default 28 days (separation needs richer, longer evidence than
+/// shares); try 2 days to see the refusal.
+fn sample_room_ua_c_cli(path: Option<&str>, days: Option<&str>) {
+    let path = path.unwrap_or("buildingmanager-sample-room-ua-c.csv");
+    let days: usize = days
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(28)
+        .clamp(1, 366);
+    let text = if path.to_ascii_lowercase().ends_with(".json") {
+        synthetic_room_ua_c_series_json(days)
+    } else {
+        synthetic_room_ua_c_series_csv(days)
+    };
+    match std::fs::write(path, text) {
+        Ok(()) => println!(
+            "Wrote synthetic per-room thermal-mass export to {path}: {days} days half-hourly, front room/kitchen/two bedrooms, with outside/heating context. Known truth: heat-loss shares 34/22/22/22%, thermal-mass shares 22/34/26/18%, vs assumed thermal mass following heat loss (34/22/22/22%); radiator shares, gains and coupling as assumed. Heating is cycled in 24-hour blocks so warm-up/cool-down dynamics separate thermal mass from heat loss over about four weeks — a steadier series is refused instead. It is not a real house.\nTry it: buildingmanager --check-rooms {path} (closest to the known truth once a whole-house model is fitted — e.g. --sample-csv + --sample-room-csv, then --import-csv, first; on a prior-only model the fit also absorbs whole-house error and says so)"
+        ),
+        Err(e) => println!("Could not write {path} ({e})."),
+    }
+}
+
 /// Dashboard rooms-card section (slice 11): measured per-room series
 /// checking the assumed split, when an export sits next to the
 /// settings; otherwise how to supply one. Preview only — viewing
@@ -1484,7 +1525,7 @@ fn room_series_block_html(
 ) -> String {
     match load_room_series(None) {
         None => format!(
-            "<p><small>Measured room temperatures: none supplied yet, so the split above stays an assumption. Save a sensor export as <code>{}</code> (columns <code>timestamp_utc,room,temp_c,t_out_c,heating_w</code>, or the same fields as JSON) and this card checks the assumed split against it — coverage, residuals, and a bounded correction only where the data earn one. Try <code>buildingmanager --sample-rooms-temp</code> for synthetic data with known truth (or <code>--sample-room-shares</code>, whose truth is a different room split, or <code>--sample-room-couplings</code>, whose truth is different internal-wall coupling), then <code>buildingmanager --check-rooms buildingmanager-sample-rooms-temp.csv</code>.</small></p>",
+            "<p><small>Measured room temperatures: none supplied yet, so the split above stays an assumption. Save a sensor export as <code>{}</code> (columns <code>timestamp_utc,room,temp_c,t_out_c,heating_w</code>, or the same fields as JSON) and this card checks the assumed split against it — coverage, residuals, and a bounded correction only where the data earn one. Try <code>buildingmanager --sample-rooms-temp</code> for synthetic data with known truth (or <code>--sample-room-shares</code>, whose truth is a different room split, or <code>--sample-room-couplings</code>, whose truth is different internal-wall coupling, or <code>--sample-room-ua-c</code>, whose truth separates thermal-mass share from heat-loss share), then <code>buildingmanager --check-rooms buildingmanager-sample-rooms-temp.csv</code>.</small></p>",
             esc(&observed_path_next_to_settings(
                 "buildingmanager-rooms-temp.csv"
             ))
@@ -1698,14 +1739,21 @@ fn rooms_demo_text(
         .iter()
         .map(|r| {
             format!(
-                "{} {:.0}% of house / {:.0}% of radiators",
+                "{} {:.0}% of heat loss / {:.0}% of thermal mass / {:.0}% of radiators",
                 r.name,
                 r.house_share * 100.0,
+                r.thermal_mass_share * 100.0,
                 r.heating_share * 100.0
             )
         })
         .collect();
     out.push_str(&format!("Assumed shares: {}.\n", shares.join("; ")));
+    // Slice 16: the separated shares' cooling rates, in the same
+    // words every surface uses.
+    out.push_str(&format!(
+        "{}\n",
+        room_time_constants_text(whole, &profile.rooms)
+    ));
     let gains: Vec<String> = profile
         .rooms
         .iter()
@@ -1735,25 +1783,25 @@ fn rooms_demo_text(
         profile.heating.fuel_name()
     ));
     out.push_str(&format!(
-        "Uncertainty: {uncertainty_label}; end range re-runs the front-room thermostat with whole-house heat loss ±{uncertainty_pct:.0}%.\n"
+        "Uncertainty: {uncertainty_label}; end range re-runs the front-room thermostat with whole-house heat loss ±{uncertainty_pct:.0}% — that range covers whole-house heat-loss uncertainty only, not room heat-loss/thermal-mass share uncertainty (assumed split).\n"
     ));
     out.push_str(
-        "Room shares, radiator shares, internal gains, reporting setpoints and internal-wall \
+        "Room heat-loss/thermal-mass shares, radiator shares, internal gains, reporting setpoints and internal-wall \
          coupling are assumed, not measured — fitting rooms separately needs per-room \
-         temperature series (--check-rooms <file> checks them: equivalent-gain correction, and a joint radiator/house-share fit with internal-wall coupling fitted jointly only where identifiability gates are met; --sample-rooms-temp / --sample-room-shares / --sample-room-couplings write synthetic known-truth data). Edit them on the dashboard (--serve); they are saved in the \
+         temperature series (--check-rooms <file> checks them: equivalent-gain correction, and a joint radiator/house-share fit with internal-wall coupling and thermal-mass separation only where identifiability gates are met; --sample-rooms-temp / --sample-room-shares / --sample-room-couplings / --sample-room-ua-c write synthetic known-truth data). Edit them on the dashboard (--serve); they are saved in the \
          settings file. The whole-house model remains the default for advice and alerts. \
          Advisory only: nothing is switched.\n",
     );
     out
 }
 
-/// Dashboard rooms card (slices 9b/10): the multi-room model where
+/// Dashboard rooms card (slices 9b/10/15): the multi-room model where
 /// people actually look, with the assumptions on the card — per-room
 /// min/max/end temperatures over the forecast week, end range at
 /// ±whole-house uncertainty, frost-risk flagging, and (on the home
-/// dashboard, for a saved house) editable house/radiator share
-/// percentages, internal gains, reporting setpoints and internal-wall
-/// coupling saved back to the settings file. Plain English
+/// dashboard, for a saved house) editable heat-loss/thermal-mass/
+/// radiator share percentages, internal gains, reporting setpoints
+/// and internal-wall coupling saved back to the settings file. Plain English
 /// throughout: room parameters are an assumed split of the
 /// whole-house model, not measured or fitted per room, and the
 /// whole-house model remains the default for advice and alerts.
@@ -1788,6 +1836,9 @@ fn rooms_card_html(
     } else {
         "your edited split, saved in the settings file"
     };
+    // Slice 16: per-room cooling rates from the (possibly
+    // separated) shares, same definition as --check-rooms.
+    let taus = room_time_constants(&whole, &profile.rooms);
     let rows: String = run
         .summaries
         .iter()
@@ -1803,10 +1854,15 @@ fn rooms_card_html(
                 "—".to_string()
             };
             format!(
-                "<tr><td>{}</td><td>{:.0}%</td><td>{:.0}%</td><td>{:.1} °C</td><td>{:.1} °C</td><td>{:.1} °C ({:.1}–{:.1})</td><td>{frost}</td></tr>",
+                "<tr><td>{}</td><td>{:.0}%</td><td>{:.0}%</td><td>{:.0}%</td><td>{}</td><td>{:.1} °C</td><td>{:.1} °C</td><td>{:.1} °C ({:.1}–{:.1})</td><td>{frost}</td></tr>",
                 esc(&s.name),
                 share.house_share * 100.0,
+                share.thermal_mass_share * 100.0,
                 share.heating_share * 100.0,
+                taus.get(i)
+                    .and_then(|t| t.tau_hours)
+                    .map(|tau| format!("~{tau:.0} h"))
+                    .unwrap_or_else(|| "—".to_string()),
                 s.min_c,
                 s.max_c,
                 s.final_c,
@@ -1836,12 +1892,15 @@ fn rooms_card_html(
             .enumerate()
             .map(|(i, r)| {
                 format!(
-                    "<label>{} — share of house %</label><input name=\"house_pct_{i}\" type=\"number\" step=\"1\" min=\"1\" max=\"97\" value=\"{:.0}\">\
+                    "<label>{} — share of house heat loss %</label><input name=\"house_pct_{i}\" type=\"number\" step=\"1\" min=\"1\" max=\"97\" value=\"{:.0}\">\
+                     <label>{} — share of thermal mass % (heavy stone/brick rooms hold more heat and swing slower; usually the same as heat loss)</label><input name=\"thermal_mass_pct_{i}\" type=\"number\" step=\"1\" min=\"1\" max=\"97\" value=\"{:.0}\">\
                      <label>{} — share of radiators % (0 = radiator off)</label><input name=\"heating_pct_{i}\" type=\"number\" step=\"1\" min=\"0\" max=\"100\" value=\"{:.0}\">\
                      <label>{} — internal gains W (cooking, people, appliances, average)</label><input name=\"gain_w_{i}\" type=\"number\" step=\"10\" min=\"0\" max=\"2000\" value=\"{:.0}\">\
                      <label>{} — reporting setpoint °C (blank = none; reporting only, never drives heating)</label><input name=\"setpoint_c_{i}\" type=\"number\" step=\"0.5\" min=\"5\" max=\"30\" value=\"{}\">",
                     esc(&r.name),
                     r.house_share * 100.0,
+                    esc(&r.name),
+                    r.thermal_mass_share * 100.0,
                     esc(&r.name),
                     r.heating_share * 100.0,
                     esc(&r.name),
@@ -1870,10 +1929,10 @@ fn rooms_card_html(
         }
         format!(
             "<form method=\"post\" action=\"/rooms\">{fields}<p><button>Save room assumptions</button></p></form>\
-             <small>Percentages are rescaled to add up to 100%, keeping the relative sizes you typed, and everything is saved in the settings file on this device. Bigger rooms and leakier outside walls mean a bigger share of the house; radiator share is roughly radiator size compared with the others. Internal gains are the average heat from cooking, people and appliances. Coupling is how fast heat leaks through the internal wall or doorway between two rooms for each °C of difference. Guesses are fine — they stay labelled as assumptions, they do not become measurements.</small>"
+             <small>Percentages are rescaled to add up to 100%, keeping the relative sizes you typed, and everything is saved in the settings file on this device. Bigger rooms and leakier outside walls mean a bigger share of the heat loss; thermal-mass share is how much of the house's stored heat the room holds (stone/brick heavy, lightweight fast-swinging — leave it equal to heat loss unless a measured fit suggests otherwise); radiator share is roughly radiator size compared with the others. Internal gains are the average heat from cooking, people and appliances. Coupling is how fast heat leaks through the internal wall or doorway between two rooms for each °C of difference. Guesses are fine — they stay labelled as assumptions, they do not become measurements.</small>"
         )
     } else if editable {
-        "<p><small>These are the sample-house assumptions. Set up your house above and save it, then the shares, gains, setpoints and coupling become editable here and are kept in the settings file.</small></p>".to_string()
+        "<p><small>These are the sample-house assumptions. Set up your house above and save it, then the shares, thermal-mass shares, gains, setpoints and coupling become editable here and are kept in the settings file.</small></p>".to_string()
     } else {
         "<p><small>Edit the room assumptions on the dashboard home page; they are saved in the settings file.</small></p>".to_string()
     };
@@ -1881,9 +1940,9 @@ fn rooms_card_html(
     format!(
         "<div class=card><h2>Rooms — assumed split of the whole house</h2>\
          <p>How the rooms might differ over the next 7 days on the usual timer (06:00–09:00 / 15:30–22:30), splitting the whole-house model (heat loss {:.0} W/K) by {split_kind}. {}</p>\
-         <table><tr><th>Room</th><th>Share of house</th><th>Radiator share</th><th>Min</th><th>Max</th><th>End of week (range)</th><th>Frost</th></tr>{rows}</table>\
-         <p>Uncertainty: {}; the end-of-week range re-runs the front-room thermostat with whole-house heat loss ±{:.0}%.</p>\
-         <p><small>Honest labelling: room shares, radiator shares, internal gains and reporting setpoints ({}) and internal-wall coupling ({}) are <strong>assumed splits of the whole-house model — not measured and not fitted per room</strong>. Whole-house meter data alone cannot tell rooms apart; fitting rooms separately needs per-room temperature series (the measured-series check below, where supplied, can earn a joint share/coupling fit — suggested typed values only, never applied). The whole-house model above remains the default for advice and alerts. Advisory only — nothing is switched.</small></p>\
+         <table><tr><th>Room</th><th>Heat-loss share</th><th>Thermal-mass share</th><th>Radiator share</th><th>Time constant (assumed)</th><th>Min</th><th>Max</th><th>End of week (range)</th><th>Frost</th></tr>{rows}</table>\
+         <p>Uncertainty: {}; the end-of-week range re-runs the front-room thermostat with whole-house heat loss ±{:.0}% — that range covers whole-house heat-loss uncertainty only, not room heat-loss/thermal-mass share uncertainty. Time constant is how slowly a room cools on its own heat loss (coupling excluded); a thermal-mass share above the heat-loss share means a slower, heavier room.</p>\
+         <p><small>Honest labelling: room heat-loss/thermal-mass shares, radiator shares, internal gains and reporting setpoints ({}) and internal-wall coupling ({}) are <strong>assumed splits of the whole-house model — not measured and not fitted per room</strong>. Whole-house meter data alone cannot tell rooms apart; fitting rooms separately needs per-room temperature series (the measured-series check below, where supplied, can earn a joint share/coupling/thermal-mass fit — suggested typed values only, never applied). The whole-house model above remains the default for advice and alerts. Advisory only — nothing is switched.</small></p>\
          {measured_block}{edit_block}</div>",
         whole.ua_w_per_k,
         esc(weather_note),
@@ -1895,14 +1954,15 @@ fn rooms_card_html(
 }
 
 /// Apply the dashboard room-assumptions form to a profile's assumed
-/// split (slices 9b/10): house/radiator percentages per room
-/// (rescaled to sum to 100% by the core), internal gains (W),
-/// reporting setpoints (°C, blank = none) and internal-wall coupling
-/// (W/K) for every pair of rooms. Names are preserved — the form
-/// edits assumptions, not the room list. Gain/setpoint/coupling
-/// fields absent from the submission keep their saved values (so a
-/// shares-only submission still works); fields present but blank or
-/// nonsense refuse the whole edit, saving nothing.
+/// split (slices 9b/10/15): heat-loss/thermal-mass/radiator
+/// percentages per room (rescaled to sum to 100% by the core),
+/// internal gains (W), reporting setpoints (°C, blank = none) and
+/// internal-wall coupling (W/K) for every pair of rooms. Names are
+/// preserved — the form edits assumptions, not the room list.
+/// Thermal-mass/gain/setpoint/coupling fields absent from the
+/// submission keep their saved values (so a shares-only submission
+/// still works); fields present but blank or nonsense refuse the
+/// whole edit, saving nothing.
 fn apply_room_form(
     profile: &HouseProfile,
     body: &str,
@@ -1917,6 +1977,14 @@ fn apply_room_form(
             .ok_or_else(|| format!("{}: radiator share is missing or not a number", share.name))?;
         share.house_share = house_pct;
         share.heating_share = heating_pct;
+        if let Some(raw) = form_field(body, &format!("thermal_mass_pct_{i}")) {
+            share.thermal_mass_share = raw.trim().parse().map_err(|_| {
+                format!(
+                    "{}: thermal-mass share is missing or not a number",
+                    share.name
+                )
+            })?;
+        }
         if let Some(raw) = form_field(body, &format!("gain_w_{i}")) {
             share.internal_gain_w = raw.trim().parse().map_err(|_| {
                 format!("{}: internal gains are missing or not a number", share.name)
@@ -3410,6 +3478,24 @@ mod rooms_tests {
             "{text}"
         );
         assert!(text.contains("nothing applied"), "{text}");
+        // Slice 15: the thermal-mass fixture (28 days, heating cycled
+        // in 24-hour blocks) recovers the separated shares through
+        // the same path, labelled suggested-only.
+        let ua_c = parse_room_series_csv(&synthetic_room_ua_c_series_csv(28)).unwrap();
+        let text = room_series_report_lines(&profile, &whole, &ua_c)
+            .unwrap()
+            .join("\n");
+        assert!(
+            text.contains("Heat-loss vs thermal-mass fit: fitted jointly"),
+            "{text}"
+        );
+        assert!(text.contains("Kitchen: heat-loss share 22%"), "{text}");
+        assert!(text.contains("thermal-mass share 34%"), "{text}");
+        assert!(
+            text.contains("type the heat-loss and thermal-mass percentages"),
+            "{text}"
+        );
+        assert!(text.contains("nothing applied"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3436,6 +3522,12 @@ mod rooms_tests {
             "{text}"
         );
         assert!(text.contains("whole-house model"), "{text}");
+        // Slice 16: time constants + uncertainty scope on --rooms.
+        assert!(text.contains("Room time constants (assumed split, not measured"), "{text}");
+        assert!(
+            text.contains("not room heat-loss/thermal-mass share uncertainty"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -3467,11 +3559,20 @@ mod rooms_tests {
         assert!(card.contains("sample-house split"), "{card}");
         assert!(card.contains("action=\"/rooms\""), "{card}");
         assert!(card.contains("name=\"house_pct_0\""), "{card}");
+        assert!(card.contains("name=\"thermal_mass_pct_0\""), "{card}");
+        assert!(card.contains("Thermal-mass share"), "{card}");
         assert!(card.contains("name=\"gain_w_1\""), "{card}");
         assert!(card.contains("name=\"setpoint_c_1\""), "{card}");
         assert!(card.contains("name=\"coupling_0_1\""), "{card}");
         assert!(card.contains("Front room–Kitchen 80 W/K"), "{card}");
         assert!(card.contains("±30%"), "{card}");
+        // Slice 16: time-constant column + uncertainty scope.
+        assert!(card.contains("Time constant (assumed)"), "{card}");
+        assert!(card.contains("~"), "{card}");
+        assert!(
+            card.contains("not room heat-loss/thermal-mass share uncertainty"),
+            "{card}"
+        );
         // Example (unsaved) house: shares shown, no save form — the
         // example must not silently become the user's setup.
         let unsaved = rooms_card_html(
@@ -3553,13 +3654,15 @@ mod rooms_tests {
         let profile = example_profile();
         // Full form: shares rescaled, gains/setpoints/coupling edited,
         // blank setpoint means none.
-        let body = "house_pct_0=34&heating_pct_0=38&gain_w_0=90&setpoint_c_0=21&\
-                    house_pct_1=22&heating_pct_1=18&gain_w_1=300&setpoint_c_1=&\
-                    house_pct_2=22&heating_pct_2=22&gain_w_2=0&setpoint_c_2=17.5&\
-                    house_pct_3=22&heating_pct_3=22&gain_w_3=20&setpoint_c_3=18&\
+        let body = "house_pct_0=34&thermal_mass_pct_0=22&heating_pct_0=38&gain_w_0=90&setpoint_c_0=21&\
+                    house_pct_1=22&thermal_mass_pct_1=34&heating_pct_1=18&gain_w_1=300&setpoint_c_1=&\
+                    house_pct_2=22&thermal_mass_pct_2=26&heating_pct_2=22&gain_w_2=0&setpoint_c_2=17.5&\
+                    house_pct_3=22&thermal_mass_pct_3=18&heating_pct_3=22&gain_w_3=20&setpoint_c_3=18&\
                     coupling_0_1=10&coupling_0_2=0&coupling_0_3=0&\
                     coupling_1_2=5&coupling_1_3=5&coupling_2_3=60";
         let (shares, couplings) = apply_room_form(&profile, body).unwrap();
+        assert!((shares[0].thermal_mass_share - 0.22).abs() < 1e-9);
+        assert!((shares[1].thermal_mass_share - 0.34).abs() < 1e-9);
         assert_eq!(shares[0].internal_gain_w, 90.0);
         assert_eq!(shares[0].setpoint_c, Some(21.0));
         assert_eq!(shares[1].internal_gain_w, 300.0);
@@ -3604,6 +3707,8 @@ mod rooms_tests {
             body.replace("coupling_0_1=10", "coupling_0_1=-1"),
             body.replace("coupling_0_1=10", "coupling_0_1=999"),
             body.replace("&coupling_2_3=60", ""),
+            body.replace("thermal_mass_pct_1=34", "thermal_mass_pct_1=0"),
+            body.replace("thermal_mass_pct_1=34", "thermal_mass_pct_1=abc"),
         ] {
             assert!(apply_room_form(&profile, &bad).is_err(), "{bad}");
         }
