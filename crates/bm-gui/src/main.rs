@@ -349,6 +349,92 @@ impl App {
     }
 }
 
+
+// ------------------------------------------------------------------- theme
+// Mockup approved by Jeff 19 Dec 2026: deep teal + amber on warm
+// off-white, purpose first, honest uncertainty.
+const TEAL_DARK: egui::Color32 = egui::Color32::from_rgb(10, 46, 40);
+const TEAL: egui::Color32 = egui::Color32::from_rgb(18, 92, 74);
+const AMBER: egui::Color32 = egui::Color32::from_rgb(242, 168, 59);
+const AMBER_SOFT: egui::Color32 = egui::Color32::from_rgb(253, 243, 226);
+const BG: egui::Color32 = egui::Color32::from_rgb(238, 242, 238);
+const CARD: egui::Color32 = egui::Color32::WHITE;
+const INK: egui::Color32 = egui::Color32::from_rgb(24, 38, 34);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(96, 112, 105);
+const SAGE: egui::Color32 = egui::Color32::from_rgb(168, 190, 175);
+const BORDER: egui::Color32 = egui::Color32::from_rgb(214, 224, 216);
+
+fn apply_theme(ctx: &egui::Context) {
+    let mut v = egui::Visuals::light();
+    v.panel_fill = BG;
+    v.window_fill = CARD;
+    v.extreme_bg_color = CARD;
+    v.faint_bg_color = BG;
+    v.override_text_color = Some(INK);
+    v.widgets.noninteractive.bg_fill = CARD;
+    v.widgets.noninteractive.fg_stroke.color = INK;
+    v.widgets.inactive.bg_fill = CARD;
+    v.widgets.inactive.weak_bg_fill = CARD;
+    v.widgets.inactive.fg_stroke.color = INK;
+    v.widgets.hovered.bg_fill = AMBER_SOFT;
+    v.widgets.hovered.fg_stroke.color = INK;
+    v.widgets.active.bg_fill = AMBER;
+    v.widgets.active.fg_stroke.color = INK;
+    v.selection.bg_fill = AMBER;
+    v.selection.stroke.color = INK;
+    for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive,
+              &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        w.rounding = egui::Rounding::same(10.0);
+        w.bg_stroke = egui::Stroke::new(1.0, BORDER);
+    }
+    v.window_rounding = egui::Rounding::same(14.0);
+    ctx.set_visuals(v);
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.button_padding = egui::vec2(14.0, 8.0);
+    use egui::{FontFamily::Proportional, FontId, TextStyle::*};
+    style.text_styles = [
+        (Heading, FontId::new(28.0, Proportional)),
+        (Body, FontId::new(15.0, Proportional)),
+        (Button, FontId::new(15.0, Proportional)),
+        (Small, FontId::new(12.5, Proportional)),
+        (Monospace, FontId::new(14.0, egui::FontFamily::Monospace)),
+    ].into();
+    ctx.set_style(style);
+}
+
+fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::none().fill(CARD).stroke(egui::Stroke::new(1.0, BORDER))
+        .rounding(16.0).inner_margin(18.0).show(ui, add).inner
+}
+fn muted(ui: &mut egui::Ui, text: impl Into<String>) {
+    ui.label(egui::RichText::new(text.into()).color(MUTED));
+}
+fn logo(ui: &mut egui::Ui, size: f32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.label(egui::RichText::new("Building").size(size).strong().color(egui::Color32::WHITE));
+        ui.label(egui::RichText::new("Manager").size(size).strong().color(AMBER));
+    });
+}
+fn choice_cards<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, value: &mut T, options: &[(&str, &str, T)]) {
+    ui.label(egui::RichText::new(label).strong());
+    ui.horizontal_wrapped(|ui| {
+        for (name, desc, v) in options {
+            let selected = *value == *v;
+            let fill = if selected { AMBER_SOFT } else { CARD };
+            let stroke = if selected { egui::Stroke::new(2.0, AMBER) } else { egui::Stroke::new(1.0, BORDER) };
+            let resp = egui::Frame::none().fill(fill).stroke(stroke).rounding(12.0)
+                .inner_margin(12.0).show(ui, |ui| {
+                    ui.set_width(150.0);
+                    ui.label(egui::RichText::new(*name).strong());
+                    if !desc.is_empty() { muted(ui, *desc); }
+                }).response.interact(egui::Sense::click());
+            if resp.clicked() { *value = *v; }
+        }
+    });
+}
+
 // ------------------------------------------------------------------ widgets
 
 fn choice<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, value: &mut T, options: &[(&str, T)]) {
@@ -364,15 +450,13 @@ impl App {
     fn wizard_ui(&mut self, ui: &mut egui::Ui) {
         let steps = WizardStep::all();
         let step = steps[self.wizard_step.min(steps.len() - 1)];
-        ui.heading("BuildingManager — set up your house");
-        ui.label(format!(
-            "Step {} of {}: {}",
-            self.wizard_step + 1,
-            steps.len(),
-            step.title()
-        ));
-        ui.label(step.help());
-        ui.separator();
+        muted(ui, format!("SETUP · STEP {} OF {}", self.wizard_step + 1, steps.len()));
+        ui.add(egui::ProgressBar::new((self.wizard_step + 1) as f32 / steps.len() as f32)
+            .fill(AMBER).desired_height(8.0));
+        ui.add_space(10.0);
+        ui.heading(step.title());
+        muted(ui, step.help());
+        ui.add_space(8.0);
         let d = &mut self.draft;
         match step {
             WizardStep::Postcode => {
@@ -387,12 +471,12 @@ impl App {
                 ui.label("Stays on this device; only map coordinates go to the weather service.");
             }
             WizardStep::House => {
-                choice(ui, "Type:", &mut d.house_type, &[
-                    ("Detached", HouseType::Detached),
-                    ("Semi", HouseType::SemiDetached),
-                    ("Terraced", HouseType::Terraced),
-                    ("Flat", HouseType::Flat),
-                    ("Bungalow", HouseType::Bungalow),
+                choice_cards(ui, "House type", &mut d.house_type, &[
+                    ("Detached", "All walls exposed to outside air", HouseType::Detached),
+                    ("Semi-detached", "One shared wall", HouseType::SemiDetached),
+                    ("Terraced", "Neighbours on both sides", HouseType::Terraced),
+                    ("Flat", "Neighbours above/below too", HouseType::Flat),
+                    ("Bungalow", "All rooms on one floor", HouseType::Bungalow),
                 ]);
                 choice(ui, "Built:", &mut d.age, &[
                     ("Before 1930", AgeBand::Pre1930),
@@ -474,7 +558,7 @@ impl App {
                 }
             },
         }
-        ui.separator();
+        ui.add_space(12.0);
         ui.horizontal(|ui| {
             if self.wizard_step > 0 && ui.button("← Back").clicked() {
                 self.wizard_step -= 1;
@@ -501,56 +585,153 @@ impl App {
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
+        ui.add_space(14.0);
+        card(ui, |ui| muted(ui, "What happens next? A few questions about walls, heating and tariff, then a two-week learning period. Early estimates carry ±30% uncertainty, shown plainly until the model earns better."));
     }
 
     fn dashboard_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(p) = self.profile.clone() else { return };
         let (model, learning) = self.model_learning(&p);
-        ui.heading(format!("{} — {}", p.house_type_label(), p.postcode));
-        ui.label(&learning.label);
-        if let Some(l) = &self.learned {
-            ui.label(format!("Learned model: {} ({})", l.status, l.source));
-        }
+        let outlook = advisory_outlook_with_learning(&p, &model, &self.forecast, &learning);
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(self.forecast_rx.is_none(), egui::Button::new("Fetch live forecast"))
-                .clicked()
-            {
+            ui.vertical(|ui| {
+                ui.heading("Your heating, advised");
+                muted(ui, format!("{} · {} · {}", p.house_type_label(), p.postcode,
+                    if self.forecast_note.starts_with("Live") { "Live forecast" } else { "Synthetic weather" }));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::Frame::none().fill(CARD).stroke(egui::Stroke::new(1.0, BORDER))
+                    .rounding(20.0).inner_margin(egui::Margin::symmetric(14.0, 7.0))
+                    .show(ui, |ui| ui.label("Advisory only — nothing controls your heating"));
+            });
+        });
+        // Hero
+        egui::Frame::none().fill(TEAL).rounding(18.0).inner_margin(22.0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width(560.0);
+                    ui.label(egui::RichText::new("Warm when you wake, without heating the house all night.")
+                        .size(26.0).strong().color(egui::Color32::WHITE));
+                    ui.label(egui::RichText::new("BuildingManager fits a thermal model to your home, checks the forecast, and works backwards from the temperature you want.")
+                        .color(egui::Color32::from_rgb(205, 226, 216)));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(format!("£{:.2}", outlook.advisory_cost_gbp))
+                            .size(40.0).strong().color(AMBER));
+                        ui.label(egui::RichText::new("advised heating this week").color(egui::Color32::WHITE));
+                        ui.label(egui::RichText::new(format!("{:.0} kWh · dumb timer £{:.2}",
+                            outlook.advisory_fuel_kwh, outlook.dumb_cost_gbp))
+                            .color(egui::Color32::from_rgb(205, 226, 216)));
+                    });
+                });
+            });
+        });
+        ui.horizontal(|ui| {
+            if ui.add_enabled(self.forecast_rx.is_none(), egui::Button::new("Fetch live forecast")).clicked() {
                 self.start_fetch(ctx);
             }
-            ui.label(&self.forecast_note);
+            muted(ui, self.forecast_note.clone());
         });
-        let outlook = advisory_outlook_with_learning(&p, &model, &self.forecast, &learning);
-        ui.separator();
-        ui.label(format!(
-            "7-day advisory: {:.0} kWh, £{:.2} (incl. £{:.2} standing charge) vs dumb timer {:.0} kWh, £{:.2} — saving £{:.2} ({:.0}%), uncertainty ±{:.0}%",
-            outlook.advisory_fuel_kwh,
-            outlook.advisory_cost_gbp,
-            outlook.standing_charge_gbp,
-            outlook.dumb_fuel_kwh,
-            outlook.dumb_cost_gbp,
-            outlook.saving_gbp,
-            outlook.saving_pct,
-            outlook.uncertainty_pct
-        ));
-        ui.label(format!("Tariff: {}", outlook.tariff_description));
-        egui::Grid::new("days").striped(true).show(ui, |ui| {
-            for h in ["Date", "Outside °C", "Heat from (am)", "Heat from (pm)", "Indoor at wake °C", "Fuel kWh", "Cost £"] {
-                ui.strong(h);
-            }
-            ui.end_row();
-            for day in &outlook.days {
-                ui.label(&day.date);
-                ui.label(format!("{:.0} to {:.0}", day.outside_min_c, day.outside_max_c));
-                ui.label(day.morning_start.as_deref().unwrap_or("—"));
-                ui.label(day.evening_start.as_deref().unwrap_or("—"));
-                ui.label(format!("{:.1}", day.indoor_at_wake_c));
-                ui.label(format!("{:.0}", day.advisory_fuel_kwh));
-                ui.label(format!("{:.2}", day.advisory_unit_cost_gbp));
+        if let Some(l) = &self.learned {
+            muted(ui, format!("Learned model: {} ({})", l.status, l.source));
+        }
+        // Chart + timeline
+        ui.columns(2, |cols| {
+            card(&mut cols[0], |ui| {
+                ui.label(egui::RichText::new("Next 7 days: advised plan vs dumb timer").size(18.0).strong());
+                let saving_line = if outlook.saving_gbp >= 0.0 {
+                    format!("Daily heating cost. This week the advised plan saves £{:.2} ({:.0}%).", outlook.saving_gbp, outlook.saving_pct)
+                } else {
+                    format!("Daily heating cost. This week the advised plan is £{:.2} more — the model is still learning, so we show that honestly rather than invent a saving.", -outlook.saving_gbp)
+                };
+                muted(ui, saving_line);
+                let max_cost = outlook.days.iter().map(|d| d.advisory_unit_cost_gbp.max(d.dumb_unit_cost_gbp))
+                    .fold(0.01f64, f64::max);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 190.0), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                let baseline = rect.bottom() - 34.0;
+                painter.line_segment([egui::pos2(rect.left(), baseline), egui::pos2(rect.right(), baseline)],
+                    egui::Stroke::new(1.0, BORDER));
+                let n = outlook.days.len().max(1) as f32;
+                let slot = rect.width() / n;
+                for (i, day) in outlook.days.iter().enumerate() {
+                    let cx = rect.left() + slot * (i as f32 + 0.5);
+                    for (j, (cost, colour)) in [(day.advisory_unit_cost_gbp, AMBER), (day.dumb_unit_cost_gbp, SAGE)].iter().enumerate() {
+                        let h = ((cost / max_cost) as f32) * (baseline - rect.top() - 8.0);
+                        let x = cx - 22.0 + j as f32 * 24.0;
+                        painter.rect_filled(egui::Rect::from_min_max(
+                            egui::pos2(x, baseline - h), egui::pos2(x + 20.0, baseline)),
+                            egui::Rounding { nw: 5.0, ne: 5.0, sw: 0.0, se: 0.0 }, *colour);
+                    }
+                    painter.text(egui::pos2(cx, baseline + 8.0), egui::Align2::CENTER_TOP,
+                        day.date.get(5..).unwrap_or(&day.date),
+                        egui::FontId::proportional(11.0), MUTED);
+                    painter.text(egui::pos2(cx, baseline + 22.0), egui::Align2::CENTER_TOP,
+                        format!("£{:.2}", day.advisory_unit_cost_gbp),
+                        egui::FontId::proportional(11.0), INK);
+                }
+                ui.horizontal(|ui| {
+                    ui.colored_label(AMBER, "■"); ui.label("Advised");
+                    ui.colored_label(SAGE, "■"); ui.label("Dumb timer");
+                });
+            });
+            card(&mut cols[1], |ui| {
+                ui.label(egui::RichText::new("Today's heating plan").size(18.0).strong());
+                if let Some(day) = outlook.days.first() {
+                    muted(ui, format!("Outside {:.0}–{:.0}°C · target {:.1}°C at wake-up",
+                        day.outside_min_c, day.outside_max_c, day.indoor_at_wake_c));
+                    let rows: Vec<(String, String, String)> = vec![
+                        (day.morning_start.clone().unwrap_or_else(|| "—".into()),
+                         "Heating on".into(),
+                         "Walls warm slowly — early, gentle start.".into()),
+                        ("07:00".into(), format!("Wake to {:.1}°C", day.indoor_at_wake_c),
+                         "Thermostat room at target; other rooms may differ.".into()),
+                        (day.evening_start.clone().unwrap_or_else(|| "—".into()),
+                         "Afternoon top-up".into(),
+                         "Before the evening temperature drop.".into()),
+                    ];
+                    for (time, title, desc) in rows {
+                        egui::Frame::none().fill(BG).rounding(12.0).inner_margin(12.0).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(time).strong().color(TEAL));
+                                ui.vertical(|ui| {
+                                    ui.label(egui::RichText::new(title).strong());
+                                    muted(ui, desc);
+                                });
+                            });
+                        });
+                    }
+                    egui::Frame::none().fill(AMBER_SOFT).stroke(egui::Stroke::new(1.0, AMBER))
+                        .rounding(12.0).inner_margin(12.0).show(ui, |ui| {
+                            ui.label("Why so early? Starting later would need a hotter, longer burn to catch up.");
+                        });
+                }
+            });
+        });
+        // Week table
+        card(ui, |ui| {
+            ui.label(egui::RichText::new("The week ahead").size(18.0).strong());
+            egui::Grid::new("days").striped(true).spacing([28.0, 8.0]).show(ui, |ui| {
+                for h in ["Day", "Outside", "Heat from", "Indoor at wake", "Fuel", "Cost"] {
+                    ui.label(egui::RichText::new(h).strong().color(MUTED));
+                }
                 ui.end_row();
-            }
+                for day in &outlook.days {
+                    ui.label(&day.date);
+                    ui.label(format!("{:.0}–{:.0}°C", day.outside_min_c, day.outside_max_c));
+                    ui.label(format!("{} · {}",
+                        day.morning_start.as_deref().unwrap_or("—"),
+                        day.evening_start.as_deref().unwrap_or("—")));
+                    ui.label(format!("{:.1}°C", day.indoor_at_wake_c));
+                    ui.label(format!("{:.0} kWh", day.advisory_fuel_kwh));
+                    ui.label(egui::RichText::new(format!("£{:.2}", day.advisory_unit_cost_gbp)).strong());
+                    ui.end_row();
+                }
+            });
+            muted(ui, format!("Tariff: {} · Estimates ±{:.0}% while learning · Edit tariff from your bill in Settings",
+                outlook.tariff_description, outlook.uncertainty_pct));
         });
-        ui.label("Advisory only — nothing controls your heating.");
     }
 
     fn rooms_ui(&mut self, ui: &mut egui::Ui) {
@@ -736,20 +917,74 @@ fn run_rooms(
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        apply_theme(ctx);
         self.poll_fetch();
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if self.profile.is_none() {
-                egui::ScrollArea::vertical().show(ui, |ui| self.wizard_ui(ui));
-                return;
-            }
-            ui.horizontal(|ui| {
-                ui.heading("BuildingManager");
-                ui.selectable_value(&mut self.tab, Tab::Dashboard, "Dashboard");
-                ui.selectable_value(&mut self.tab, Tab::Rooms, "Rooms");
-                ui.selectable_value(&mut self.tab, Tab::Suggestions, "Suggestions");
-                ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
+        if self.profile.is_none() {
+            egui::SidePanel::left("onboarding-brand").exact_width(380.0)
+                .frame(egui::Frame::none().fill(TEAL_DARK).inner_margin(36.0))
+                .show(ctx, |ui| {
+                    logo(ui, 26.0);
+                    ui.add_space(60.0);
+                    ui.label(egui::RichText::new("Your house,
+learning to heat
+itself well.")
+                        .size(38.0).strong().color(egui::Color32::WHITE));
+                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new("BuildingManager learns how quickly your home warms and cools, then advises heating times that hit your comfort target without waste.")
+                        .size(16.0).color(egui::Color32::from_rgb(190, 212, 201)));
+                    ui.add_space(50.0);
+                    for line in ["Advisory only — it never controls your boiler",
+                                 "Honest uncertainty while it learns",
+                                 "Your data stays on this device"] {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(AMBER, "●");
+                            ui.label(egui::RichText::new(line).color(egui::Color32::WHITE));
+                        });
+                        ui.add_space(8.0);
+                    }
+                });
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_max_width(760.0);
+                    self.wizard_ui(ui);
+                });
             });
-            ui.separator();
+            return;
+        }
+        egui::SidePanel::left("sidebar").exact_width(230.0)
+            .frame(egui::Frame::none().fill(TEAL_DARK).inner_margin(20.0))
+            .show(ctx, |ui| {
+                logo(ui, 22.0);
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Learns how your house heats and cools, then advises when to run the heating.")
+                    .color(egui::Color32::from_rgb(190, 212, 201)));
+                ui.add_space(24.0);
+                for (tab, name) in [(Tab::Dashboard, "Dashboard"), (Tab::Rooms, "Rooms"),
+                                    (Tab::Suggestions, "Suggestions"), (Tab::Settings, "Settings")] {
+                    let selected = self.tab == tab;
+                    let btn = egui::Button::new(egui::RichText::new(name)
+                        .color(if selected { INK } else { egui::Color32::WHITE }).strong())
+                        .fill(if selected { AMBER } else { TEAL_DARK })
+                        .stroke(egui::Stroke::NONE).rounding(10.0)
+                        .min_size(egui::vec2(ui.available_width(), 40.0));
+                    if ui.add(btn).clicked() { self.tab = tab; }
+                    ui.add_space(6.0);
+                }
+                ui.add_space(30.0);
+                if let Some(p) = self.profile.clone() {
+                    let (_, learning) = self.model_learning(&p);
+                    egui::Frame::none().fill(egui::Color32::from_rgb(16, 66, 56))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 96, 82)))
+                        .rounding(14.0).inner_margin(14.0).show(ui, |ui| {
+                            ui.label(egui::RichText::new("Learning your house").strong().color(egui::Color32::WHITE));
+                            let frac = (1.0 - learning.uncertainty_pct / 40.0).clamp(0.05, 1.0) as f32;
+                            ui.add(egui::ProgressBar::new(frac).fill(AMBER).desired_height(8.0));
+                            ui.label(egui::RichText::new(format!("Estimates ±{:.0}%. Accuracy improves as meter and temperature data arrive.", learning.uncertainty_pct))
+                                .color(egui::Color32::from_rgb(190, 212, 201)));
+                        });
+                }
+            });
+        egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                 Tab::Dashboard => self.dashboard_ui(ui, ctx),
                 Tab::Rooms => self.rooms_ui(ui),
@@ -776,7 +1011,7 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([980.0, 720.0])
+            .with_inner_size([1280.0, 840.0])
             .with_title("BuildingManager"),
         ..Default::default()
     };
