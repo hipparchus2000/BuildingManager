@@ -1,5 +1,7 @@
 # BuildingManager
 
+**[LenaOS Team showcase — everything playable in the browser](https://hipparchus2000.github.io/)**
+
 BuildingManager is a mathematical/software simulator for intelligent building heating control. Each building learns itself: fit heat-loss (UA) and thermal mass from internal temperatures, half-hourly energy use and outside temperature, with honest uncertainty, then use a deterministic controller with hard safety limits. An LLM may suggest; it never drives the boiler.
 
 ## Native GUI (bm-gui)
