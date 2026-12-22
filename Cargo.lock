@@ -137,6 +137,7 @@ name = "bm-desktop"
 version = "0.1.0"
 dependencies = [
  "bm-core",
+ "bm-shell",
 ]
 
 [[package]]
@@ -144,7 +145,15 @@ name = "bm-gui"
 version = "0.1.0"
 dependencies = [
  "bm-core",
+ "bm-shell",
  "eframe",
+]
+
+[[package]]
+name = "bm-shell"
+version = "0.1.0"
+dependencies = [
+ "bm-core",
 ]
 
 [[package]]
