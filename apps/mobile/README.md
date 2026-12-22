@@ -2,22 +2,13 @@
 
 Jeff's direction: both platforms, from the start.
 
-## Slice 1 (now): installable PWA, both phones today
+## Slice 1 (removed 22 Dec 2026): LAN web UI / PWA
 
-The desktop app serves the phone UI on the home Wi-Fi:
-
-```
-buildingmanager --serve
-```
-
-- **iPhone:** open the address in Safari → Share → Add to Home Screen.
-- **Android:** open it in Chrome → ⋮ → Install app.
-
-Same wizard steps, same house model (`bm-core`), responsive layout,
-offline shell via service worker. No app-store gate, no account, data
-stays in the house. This is the honest first phone app: it works on both
-platforms immediately while the native shells are built. The dashboard
-includes the slice-7a alerts card (preview only).
+The desktop app used to serve a phone PWA on the home Wi-Fi
+(`buildingmanager --serve`). The 21 Dec 2026 code review found it
+bound 0.0.0.0 with no authentication and accepted Bright credentials
+over plain HTTP, so Jeff approved deleting it. The native GUI
+(`bm-gui`) is the dashboard; phones wait for the native shells.
 
 ## Slice 7a (18 Dec 2026, done): alert decisions, no delivery yet
 
@@ -25,7 +16,7 @@ The notification *decision* engine is pure, tested code in `bm-core`:
 house-cold / dog-home / frost-risk / heating-failure-suspected, with
 hysteresis, a 6-hour repeat interval and quiet hours so it does not
 nag, and plain-English wording with the model uncertainty shown.
-Today it surfaces via `buildingmanager --alerts` and the dashboard;
+Today it surfaces via `buildingmanager --alerts` and the native GUI;
 the native shells will push exactly these decisions, unchanged.
 
 ## Slice 7b (blocked on Jeff/store): native shells + push
@@ -47,5 +38,4 @@ accounts, signing identities and store submission. Do not attempt
 store submission or purchases without him.
 
 Native is deliberately after the learning loop: the screens settled
-against real house data before store review cycles start. The PWA
-remains the fallback for any phone.
+against real house data before store review cycles start. 
