@@ -2,8 +2,9 @@
 name = "bm-desktop"
 version = "0.1.0"
 edition = "2021"
-description = "BuildingManager desktop app for Windows, macOS and Linux: onboarding wizard CLI + local web UI / phone PWA."
+description = "BuildingManager desktop app for Windows, macOS and Linux: onboarding wizard CLI."
 license = "MIT"
 
 [dependencies]
 bm-core = { path = "../bm-core" }
+bm-shell = { path = "../bm-shell" }

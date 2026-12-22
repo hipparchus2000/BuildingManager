@@ -7,6 +7,7 @@ license = "MIT"
 
 [dependencies]
 bm-core = { path = "../bm-core" }
+bm-shell = { path = "../bm-shell" }
 # Native window via eframe/glow (OpenGL): one codebase, real OS window
 # on Windows/macOS/Linux, no browser engine. Default features would pull
 # wgpu; glow is the lighter native path and cross-compiles cleanly.

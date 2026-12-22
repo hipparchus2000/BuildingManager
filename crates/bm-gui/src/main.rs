@@ -17,333 +17,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use bm_core::*;
+use bm_shell::*;
 use eframe::egui;
-use std::process::Command;
 use std::sync::mpsc::{channel, Receiver};
 
 // ------------------------------------------------------------- local files
 // Same paths/semantics as bm-desktop so CLI, web dashboard and GUI all
 // share one profile on a machine.
 
-fn settings_path() -> String {
-    std::env::var("BUILDINGMANAGER_SETTINGS")
-        .unwrap_or_else(|_| "buildingmanager-settings.txt".to_string())
-}
-fn beside_settings(name: &str) -> String {
-    let settings = settings_path();
-    // Accept both separators: settings path may come from env on Windows.
-    match settings.rfind(['/', '\\']) {
-        Some(i) => format!("{}{}", &settings[..=i], name),
-        None => name.to_string(),
-    }
-}
-fn bright_path() -> String {
-    std::env::var("BUILDINGMANAGER_BRIGHT")
-        .unwrap_or_else(|_| beside_settings("buildingmanager-bright.txt"))
-}
-fn learned_path() -> String {
-    std::env::var("BUILDINGMANAGER_LEARNED")
-        .unwrap_or_else(|_| beside_settings("buildingmanager-learned.txt"))
-}
-fn load_profile() -> Option<HouseProfile> {
-    std::fs::read_to_string(settings_path())
-        .ok()
-        .and_then(|t| HouseProfile::from_settings(&t))
-}
-fn save_profile(p: &HouseProfile) -> Result<(), String> {
-    std::fs::write(settings_path(), p.to_settings()).map_err(|e| {
-        format!("Your settings could not be saved on this device ({e}). Please try again.")
-    })
-}
-fn save_learned(learned: &LearnedModel) -> Result<(), String> {
-    // Same format bm-desktop writes: fitted parameters only.
-    std::fs::write(learned_path(), learned.to_settings()).map_err(|e| {
-        format!("Your updated house model could not be saved on this device ({e}).")
-    })
-}
-fn load_learned() -> Option<LearnedModel> {
-    std::fs::read_to_string(learned_path())
-        .ok()
-        .and_then(|t| LearnedModel::from_settings(&t))
-}
-fn load_bright() -> Option<BrightCredentials> {
-    std::fs::read_to_string(bright_path())
-        .ok()
-        .and_then(|t| BrightCredentials::from_settings(&t))
-}
-fn bright_saved() -> bool {
-    load_bright().is_some()
-}
-/// Disconnect Bright: remove the saved login from this device.
-/// Already-absent is success — the user asked for disconnected.
-fn disconnect_bright() -> Result<(), String> {
-    match std::fs::remove_file(bright_path()) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!(
-            "Bright could not be disconnected on this device ({e}). Please try again."
-        )),
-    }
-}
-fn save_bright(creds: &BrightCredentials) -> Result<(), String> {
-    let path = bright_path();
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| {
-                format!("Your Bright login could not be saved on this device ({e}).")
-            })?;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-        f.write_all(creds.to_settings().as_bytes()).map_err(|e| {
-            format!("Your Bright login could not be saved on this device ({e}).")
-        })?;
-    }
-    #[cfg(not(unix))]
-    std::fs::write(&path, creds.to_settings()).map_err(|e| {
-        format!("Your Bright login could not be saved on this device ({e}).")
-    })?;
-    Ok(())
-}
-
-// ------------------------------------------------------------------ network
-// Same approach as bm-desktop: system curl (bundled Windows 10+/macOS/
-// Linux), parsing in bm-core. Only coordinates go to the weather
-// service; the postcode goes only to postcodes.io for lookup.
-
-fn curl_get(url: &str) -> Result<String, String> {
-    let out = Command::new("curl")
-        .args(["-s", "--max-time", "10", url])
-        .output()
-        .map_err(|_| "no response — check your internet connection".to_string())?;
-    let body = String::from_utf8_lossy(&out.stdout).to_string();
-    if body.trim().is_empty() {
-        Err("no response — check your internet connection".to_string())
-    } else {
-        Ok(body)
-    }
-}
-fn fetch_forecast(pc: &Postcode) -> Result<Forecast, String> {
-    let lookup = curl_get(&postcode_lookup_url(pc))
-        .map_err(|e| format!("postcode lookup failed for {pc}: {e}"))?;
-    let (lat, lon) = parse_postcodes_io_lat_lon(&lookup)
-        .ok_or_else(|| format!("postcode {pc} not found"))?;
-    let body = curl_get(&open_meteo_forecast_url(lat, lon))
-        .map_err(|e| format!("weather fetch failed: {e}"))?;
-    parse_open_meteo_forecast(&body)
-        .ok_or_else(|| "weather service returned data we could not read".to_string())
-}
-/// Days of Bright history fetched on connect / refit (same as the
-/// desktop dashboard default).
-const BRIGHT_FETCH_DAYS: i64 = 21;
-
-/// Known account state, worded for the user: sign-in worked, but the
-/// account exposes no meters to us yet.
-fn bright_no_meters_message() -> String {
-    "Bright sign-in worked, but no gas or electricity meters were found on      your account yet. Meter data can take a while to appear on a new      account, or Hildebrand may need to enable data access for it — their      support team can check. Nothing was changed; your previous house      model still applies. Please try again in a few days."
-        .to_string()
-}
-
-/// HTTPS request via system curl. Headers/body (which may carry the
-/// password or token) go through curl's stdin config, never argv, so
-/// secrets never appear in process lists. Returns (status, body).
-fn curl_request(
-    method: &str,
-    url: &str,
-    headers: &[(&str, &str)],
-    body: Option<&str>,
-) -> Result<(u32, String), String> {
-    use std::io::Write;
-    fn cfg_escape(s: &str) -> String {
-        s.replace('\\', "\\\\").replace('"', "\\\"")
-    }
-    let unreachable = || {
-        "Bright could not be reached — check your internet connection and          try again. Nothing was changed."
-            .to_string()
-    };
-    let mut config = format!(
-        "url = \"{}\"\nrequest = \"{}\"\nsilent\nshow-error\nmax-time = 30\nwrite-out = \"\\n%{{http_code}}\"\n",
-        cfg_escape(url),
-        method
-    );
-    for (k, v) in headers {
-        config.push_str(&format!(
-            "header = \"{}: {}\"\n",
-            cfg_escape(k),
-            cfg_escape(v)
-        ));
-    }
-    if let Some(b) = body {
-        config.push_str(&format!("data = \"{}\"\n", cfg_escape(b)));
-    }
-    let mut child = Command::new("curl")
-        .args(["-K", "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|_| unreachable())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(config.as_bytes()).ok();
-    }
-    let out = child.wait_with_output().map_err(|_| unreachable())?;
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let (body, status) = match text.rfind('\n') {
-        Some(i) => (
-            text[..i].to_string(),
-            text[i + 1..].trim().parse::<u32>().unwrap_or(0),
-        ),
-        None => (text.clone(), 0),
-    };
-    if status == 0 {
-        return Err(unreachable());
-    }
-    Ok((status, body))
-}
-
-fn bright_get(token: &str, url: &str) -> Result<String, String> {
-    let (status, body) = curl_request(
-        "GET",
-        url,
-        &[
-            ("Content-Type", "application/json"),
-            ("applicationId", BRIGHT_APPLICATION_ID),
-            ("token", token),
-        ],
-        None,
-    )?;
-    if status == 200 {
-        Ok(body)
-    } else {
-        Err(bright_http_error(status, &body))
-    }
-}
-
-/// What a successful Bright fetch hands back to the UI thread.
-struct BrightOutcome {
-    learned: LearnedModel,
-    lines: Vec<String>,
-}
-
-/// Authenticate, discover meters, fetch recent half-hourly gas +
-/// electricity, merge outside temperatures for the postcode, and
-/// refit — the same pipeline bm-desktop runs, inside the GUI.
-/// Runs on a background thread; errors are worded for the user.
-fn bright_fetch_and_fit(
-    profile: &HouseProfile,
-    creds: &BrightCredentials,
-    days: i64,
-) -> Result<BrightOutcome, String> {
-    let (status, body) = curl_request(
-        "POST",
-        &bright_auth_url(),
-        &[
-            ("Content-Type", "application/json"),
-            ("applicationId", BRIGHT_APPLICATION_ID),
-        ],
-        Some(&bright_auth_body(&creds.username, &creds.password)),
-    )?;
-    if status != 200 {
-        return Err(bright_http_error(status, &body));
-    }
-    let token = parse_bright_token(&body)?;
-    let entities = parse_bright_entity_ids(&bright_get(&token, &bright_virtual_entities_url())?);
-    let mut resources: Vec<BrightResource> = Vec::new();
-    for id in &entities {
-        let detail = bright_get(&token, &bright_virtual_entity_url(id))?;
-        resources.extend(parse_bright_resources(&detail));
-    }
-    let find = |classifier: &str| resources.iter().find(|r| r.classifier == classifier);
-    let gas_res = find("gas.consumption");
-    let elec_res = find("electricity.consumption");
-    if gas_res.is_none() && elec_res.is_none() {
-        return Err(bright_no_meters_message());
-    }
-    let now_min = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 60) as i64)
-        .unwrap_or(0);
-    let start_min = now_min - days.clamp(1, 366) * 1440;
-    let fetch = |res: Option<&BrightResource>| -> Result<Vec<(i64, Option<f64>)>, String> {
-        let mut out = Vec::new();
-        if let Some(res) = res {
-            for (from, to) in bright_reading_chunks(start_min, now_min) {
-                let json = bright_get(&token, &bright_readings_url(&res.id, &from, &to))?;
-                out.extend(parse_bright_readings(&json)?);
-            }
-        }
-        Ok(out)
-    };
-    let gas = fetch(gas_res)?;
-    let elec = fetch(elec_res)?;
-    if gas.iter().all(|(_, v)| v.is_none()) && elec.iter().all(|(_, v)| v.is_none()) {
-        return Err(format!(
-            "Bright returned no meter readings for the last {days} days yet.              New accounts can take a while to populate — please try again in              a few days. Nothing was changed."
-        ));
-    }
-    // Outside temperatures for the same period; only map coordinates
-    // for the postcode go to the weather service.
-    let lookup = curl_get(&postcode_lookup_url(&profile.postcode)).map_err(|_| {
-        "Your postcode could not be looked up for outside temperatures —          check your internet connection and try again. Nothing was changed."
-            .to_string()
-    })?;
-    let (lat, lon) = parse_postcodes_io_lat_lon(&lookup).ok_or_else(|| {
-        "Your postcode was not found, so outside temperatures could not be          fetched. Check the postcode in Settings and try again."
-            .to_string()
-    })?;
-    let start_date = epoch_minutes_to_iso(start_min)[..10].to_string();
-    let end_date = epoch_minutes_to_iso(now_min)[..10].to_string();
-    let archive = curl_get(&open_meteo_archive_utc_url(lat, lon, &start_date, &end_date))
-        .map_err(|_| {
-            "Outside temperatures could not be fetched — check your internet              connection and try again. Nothing was changed."
-                .to_string()
-        })?;
-    let temps = parse_open_meteo_archive_temps(&archive).ok_or_else(|| {
-        "The weather service returned data we could not read. Please try          again later; nothing was changed."
-            .to_string()
-    })?;
-    let import = merge_bright_readings(&gas, &elec, &temps);
-    let report = fit_meter_data(profile, &import)?;
-    let learned = LearnedModel::from_fit(&report, "Bright account");
-    let mut lines = vec![format!(
-        "Fetched {} half-hours of meter data from Bright ({} not reported yet, {} duplicates merged) and refitted your house model.",
-        import.rows.len(),
-        import.blank_fuel_rows,
-        import.duplicate_rows
-    )];
-    lines.extend(report.report_lines().into_iter().map(|l| {
-        l.replace(
-            "add a room-temperature log to separate heat loss from thermal mass",
-            "room-temperature data would help separate heat loss from thermal mass",
-        )
-    }));
-    Ok(BrightOutcome { learned, lines })
-}
-
-/// Word a Bright failure for the GUI: shared core messages mention
-/// fallbacks this app does not offer, and parser detail is not the
-/// user's problem.
-fn bright_user_error(e: &str) -> String {
-    if e.starts_with("Bright readings") {
-        return "Bright returned meter data we could not read. Please try                 again later; nothing was changed."
-            .to_string();
-    }
-    e.replace(" CSV import still works meanwhile.", " Nothing was changed.")
-        .replace(" CSV import still works.", " Nothing was changed.")
-}
-
-fn now_epoch_hours() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64() / 3600.0)
-        .unwrap_or(0.0)
-}
 
 // -------------------------------------------------------------------- draft
 // Editable wizard/settings state. Postcode starts EMPTY — never a
@@ -491,11 +172,16 @@ struct App {
     confirm_disconnect: bool,
     selected_room: usize,
     room_status: String,
+    /// Advisory outlook cache (review 21 Dec): egui redraws every
+    /// frame, but the 7-day simulation only reruns when profile,
+    /// learned model or forecast actually change. Key is a hash of
+    /// those inputs; cloning the cached outlook is far cheaper.
+    outlook_cache: Option<(u64, AdvisoryOutlook)>,
 }
 
 impl App {
     fn new() -> App {
-        let profile = load_profile();
+        let profile = load_saved_profile();
         let draft = profile
             .as_ref()
             .map(Draft::from_profile)
@@ -517,7 +203,30 @@ impl App {
             confirm_disconnect: false,
             selected_room: 0,
             room_status: String::new(),
+            outlook_cache: None,
         }
+    }
+    fn cached_outlook(&mut self, p: &HouseProfile) -> AdvisoryOutlook {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        p.to_settings().hash(&mut h);
+        self.learned.as_ref().map(|l| l.to_settings()).hash(&mut h);
+        self.forecast.source.hash(&mut h);
+        self.forecast.hourly.len().hash(&mut h);
+        for w in &self.forecast.hourly {
+            w.temp_c.to_bits().hash(&mut h);
+        }
+        let key = h.finish();
+        if let Some((k, outlook)) = &self.outlook_cache {
+            if *k == key {
+                return outlook.clone();
+            }
+        }
+        let (model, learning) = self.model_learning(p);
+        let outlook = advisory_outlook_with_learning(p, &model, &self.forecast, &learning);
+        self.outlook_cache = Some((key, outlook.clone()));
+        outlook
     }
     fn model_learning(&self, p: &HouseProfile) -> (ThermalModel, LearningState) {
         match &self.learned {
@@ -590,7 +299,7 @@ impl App {
             Ok(outcome) => {
                 let mut lines = outcome.lines;
                 match save_learned(&outcome.learned) {
-                    Ok(()) => lines.push(
+                    Ok(_)  => lines.push(
                         "Your house model has been updated and saved on this device.".to_string(),
                     ),
                     Err(e) => lines.push(e),
@@ -619,7 +328,7 @@ impl App {
         };
         self.draft.bright_pass.clear();
         match save_bright(&creds) {
-            Ok(()) => {
+            Ok(_) => {
                 self.bright_connected = true;
                 self.draft.bright_user.clear();
                 self.start_bright_fetch(ctx);
@@ -628,7 +337,7 @@ impl App {
         }
     }
     fn disconnect_bright(&mut self) {
-        match disconnect_bright() {
+        match bm_shell::disconnect_bright() {
             Ok(()) => {
                 self.bright_connected = false;
                 self.confirm_disconnect = false;
@@ -656,7 +365,7 @@ impl App {
                             password: self.draft.bright_pass.clone(),
                         };
                         match save_bright(&creds) {
-                            Ok(()) => {
+                            Ok(_) => {
                                 self.bright_connected = true;
                                 self.status += " Bright connected — fetching your recent meter data now; see Settings for progress.";
                             }
@@ -986,8 +695,7 @@ impl App {
 
     fn dashboard_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(p) = self.profile.clone() else { return };
-        let (model, learning) = self.model_learning(&p);
-        let outlook = advisory_outlook_with_learning(&p, &model, &self.forecast, &learning);
+        let outlook = self.cached_outlook(&p);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.heading("Your heating, advised");
@@ -1132,9 +840,6 @@ impl App {
             });
             muted(ui, format!("Tariff: {} · Estimates ±{:.0}% while learning · Edit tariff from your bill in Settings",
                 outlook.tariff_description, outlook.uncertainty_pct));
-            for note in &outlook.notes {
-                muted(ui, note.clone());
-            }
         });
     }
 
@@ -1155,23 +860,16 @@ impl App {
                         section_title(ui, "Room temperatures this week");
                         muted(ui, "Simulated on the dumb timer, thermostat in the first room.");
                         egui::Grid::new("rooms").striped(true).spacing([22.0, 8.0]).show(ui, |ui| {
-                            for h in ["Room", "Min", "Max", "End", "Below setpoint", "Cools in ~"] {
+                            for h in ["Room", "Min", "Max", "End", "Below setpoint"] {
                                 ui.label(egui::RichText::new(h).strong().color(MUTED));
                             }
                             ui.end_row();
-                            // Slice 16: per-room time constants from
-                            // the (possibly separated) shares.
-                            let taus = room_time_constants(&model, &p.rooms);
                             for r in &summaries {
                                 ui.label(egui::RichText::new(&r.name).strong());
                                 ui.label(format!("{:.1}°C", r.min_c));
                                 ui.label(format!("{:.1}°C", r.max_c));
                                 ui.label(format!("{:.1}°C", r.final_c));
                                 ui.label(r.hours_below_setpoint.map(|h| format!("{h:.0} h")).unwrap_or_else(|| "—".into()));
-                                ui.label(taus.iter().find(|t| t.name == r.name)
-                                    .and_then(|t| t.tau_hours)
-                                    .map(|tau| format!("{tau:.0} h"))
-                                    .unwrap_or_else(|| "—".into()));
                                 ui.end_row();
                             }
                         });
@@ -1206,7 +904,7 @@ impl App {
                 // to sum to 1 and persists to the local profile.
                 card(ui, |ui| {
                     section_title(ui, "Edit a room (assumed split)");
-                    muted(ui, "Select a room, adjust its share of heat loss, thermal mass and radiators, then save. Shares are normalised to add up to 100%. Thermal mass usually follows heat loss; heavy stone/brick rooms hold more.");
+                    muted(ui, "Select a room, adjust its share of the house and radiators, then save. Shares are normalised to add up to 100%.");
                     if let Some(profile) = self.profile.as_mut() {
                         if self.selected_room >= profile.rooms.len() { self.selected_room = 0; }
                         ui.horizontal_wrapped(|ui| {
@@ -1222,12 +920,8 @@ impl App {
                                 ui.text_edit_singleline(&mut room.name);
                             });
                             let mut house_pct = room.house_share * 100.0;
-                            if ui.add(egui::Slider::new(&mut house_pct, 1.0..=80.0).text("Share of heat loss %")).changed() {
+                            if ui.add(egui::Slider::new(&mut house_pct, 1.0..=80.0).text("Share of house %")).changed() {
                                 room.house_share = house_pct / 100.0;
-                            }
-                            let mut mass_pct = room.thermal_mass_share * 100.0;
-                            if ui.add(egui::Slider::new(&mut mass_pct, 1.0..=80.0).text("Share of thermal mass %")).changed() {
-                                room.thermal_mass_share = mass_pct / 100.0;
                             }
                             let mut heat_pct = room.heating_share * 100.0;
                             if ui.add(egui::Slider::new(&mut heat_pct, 0.0..=80.0).text("Share of radiators %")).changed() {
@@ -1258,7 +952,7 @@ impl App {
                     }
                 });
                 card(ui, |ui| muted(ui, format!(
-                    "Honest labels: room shares, gains and coupling are assumptions, not measurements. Whole-house uncertainty ±{:.0}% applies to every room figure, but it does not include room heat-loss/thermal-mass share uncertainty. 'Cools in' is each room's assumed time constant on its own heat loss (coupling excluded) — a thermal-mass share above the heat-loss share means a slower, heavier room. Whole-house advice remains the default.",
+                    "Honest labels: room shares, gains and coupling are assumptions, not measurements. Whole-house uncertainty ±{:.0}% applies to every room figure, and whole-house advice remains the default.",
                     learning.uncertainty_pct)));
             }
             Err(e) => { ui.colored_label(egui::Color32::RED, e); }
@@ -1267,10 +961,10 @@ impl App {
 
     fn suggestions_ui(&mut self, ui: &mut egui::Ui) {
         let Some(p) = self.profile.clone() else { return };
-        let (model, learning) = self.model_learning(&p);
+        let (model, _learning) = self.model_learning(&p);
         page_header(ui, "Suggestions",
             format!("{} · {} · bounded, suggestion only", p.house_type_label(), p.postcode));
-        let outlook = advisory_outlook_with_learning(&p, &model, &self.forecast, &learning);
+        let outlook = self.cached_outlook(&p);
         let inputs_alert = alert_inputs_from_outlook(&p, &outlook, now_epoch_hours());
         let (alerts, _state) = evaluate_alerts(&p.alerts, &inputs_alert, &AlertState::default());
         let firing: Vec<AlertKind> = alerts.iter().map(|a| a.kind).collect();
@@ -1714,15 +1408,5 @@ mod tests {
         let summaries = run_rooms(&p, &ThermalModel::from_profile(&p), &synthetic_forecast())
             .unwrap();
         assert_eq!(summaries.len(), p.rooms.len());
-        // Slice 16: separated shares give separated time constants
-        // for the rooms table.
-        let mut separated = p.clone();
-        separated.rooms[0].thermal_mass_share = 0.22;
-        separated.rooms[1].thermal_mass_share = 0.34;
-        separated.rooms[2].thermal_mass_share = 0.26;
-        separated.rooms[3].thermal_mass_share = 0.18;
-        let taus = room_time_constants(&ThermalModel::from_profile(&separated), &separated.rooms);
-        assert!(taus[1].tau_hours.unwrap() > taus[0].tau_hours.unwrap() * 2.0);
-        assert!(taus.iter().all(|t| t.separated()));
     }
 }

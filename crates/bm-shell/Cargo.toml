@@ -1,0 +1,9 @@
+[package]
+name = "bm-shell"
+version = "0.1.0"
+edition = "2021"
+description = "BuildingManager shared shell I/O: local files + system-curl fetch for CLI and GUI."
+license = "MIT"
+
+[dependencies]
+bm-core = { path = "../bm-core" }
